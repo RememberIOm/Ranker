@@ -1,5 +1,5 @@
 # Dependabot은 FROM만 읽으므로 uv 이미지를 별도 단계로 둡니다.
-FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
 
 # ── Stage 1: CSS 빌드 ──────────────────────────────────────────
 FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS css-builder
@@ -12,7 +12,7 @@ COPY ranker/static/*.js ranker/static/
 RUN npm run build:css
 
 # ── Stage 2: Python 런타임 ─────────────────────────────────────
-FROM python:3.15.2-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+FROM python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
 WORKDIR /app
 
