@@ -1,5 +1,7 @@
+import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
 export default defineConfig({
+  plugins: [tailwindcss()],
   build: { target: "es2024" },
   preview: {
     headers: {

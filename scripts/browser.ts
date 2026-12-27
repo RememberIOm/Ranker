@@ -28,9 +28,6 @@ try {
     const buffer = Buffer.from(JSON.stringify(data));
     const page = await browser.newPage();
     page.setDefaultTimeout(90000);
-    page.on("dialog", async (d) => {
-      await d.accept();
-    });
     page.on("pageerror", (e) => console.error(e));
     await page.goto(url);
     await page.waitForSelector("main[aria-busy=false]");
@@ -38,22 +35,24 @@ try {
     await page
       .locator("input[type=file]")
       .setInputFiles({ name: "sample.json", mimeType: "application/json", buffer });
-    await page.waitForSelector("tbody");
+    await page.getByRole("button", { name: "불러오기", exact: true }).click();
+    await page.getByRole("button", { name: "새 랭킹으로 불러오기" }).click();
+    await page.getByRole("table", { name: "순위표" }).waitFor();
     const imported = performance.now();
     await page.reload();
-    await page.waitForSelector(".card");
+    await page.waitForSelector(".criteria-card");
     const restored = performance.now();
     const times: number[] = [];
     for (let j = 0; j < 6; j++) {
-      await page.getByText("A 최고", { exact: true }).click();
-      await page.getByText("C 최하", { exact: true }).click();
+      await page.locator(".vote-btn").first().click();
+      await page.locator(".vote-btn").last().click();
       const ms = await page.evaluate(async () => {
         const start = performance.now();
-        document.querySelector<HTMLButtonElement>(".submit")!.click();
+        document.querySelector<HTMLButtonElement>(".btn-primary[aria-keyshortcuts]")!.click();
         await new Promise<void>((resolve, reject) => {
           const observer = new MutationObserver(() => {
             const error = document.querySelector('[role="alert"]');
-            if (error || document.querySelector(".result")) {
+            if (error || document.querySelector("dialog[open]")) {
               observer.disconnect();
               if (error) reject(Error(error.textContent ?? "오류"));
               else resolve();
@@ -64,7 +63,7 @@ try {
         return performance.now() - start;
       });
       if (j) times.push(ms);
-      await page.getByText("다음 대결 →", { exact: true }).click();
+      await page.getByText("다음 대결", { exact: true }).click();
     }
     console.log({
       chromium: browser.version(),

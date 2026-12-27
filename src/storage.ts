@@ -46,7 +46,22 @@ export async function read(key: string): Promise<Entry> {
   return { metadata, board, baseline, history };
 }
 
-export type Change = "create" | "edit" | "vote" | "undo" | "clear" | "delete";
+export async function remove({ key, revision }: Version) {
+  const tx = (await database).transaction(["library", "boards", "baselines", "votes"], "readwrite", {
+    durability: "strict",
+  });
+  const library = tx.objectStore("library");
+  if ((await library.get(key))?.revision !== revision) throw Error(conflict);
+  await Promise.all([
+    library.delete(key),
+    tx.objectStore("boards").delete(key),
+    tx.objectStore("baselines").delete(key),
+    tx.objectStore("votes").delete(range(key)),
+    tx.done,
+  ]);
+}
+
+export type Change = "create" | "edit" | "vote" | "undo" | "clear";
 export async function save(entry: Entry, change: Change) {
   const { metadata, board, baseline, history } = entry;
   const { key, revision } = metadata;
@@ -61,33 +76,24 @@ export async function save(entry: Entry, change: Change) {
     const current = await library.get(key);
     if (change === "create" ? !!current : current?.revision !== revision - 1) throw Error(conflict);
     const writes: Promise<unknown>[] = [];
-    if (change === "delete")
-      writes.push(
-        library.delete(key),
-        boards.delete(key),
-        baselines.delete(key),
-        votes.delete(range(key)),
-      );
-    else {
-      writes.push(library.put(metadata, key));
-      if (change === "create" || change === "edit") writes.push(boards.put(board, key));
-      if (change === "create" || change === "edit" || change === "clear")
-        writes.push(baselines.put(baseline, key));
-      // 중첩 객체 수에 비례하는 구조화 복제 비용을 피하고 마지막 묶음만 갱신한다.
-      const writePage = (at: number) => {
-        const page = history.slice(at, at + votesPerBlock);
-        writes.push(votes.put(JSON.stringify(page), [key, at]));
-      };
-      if (change === "create") {
-        for (let at = 0; at < history.length; at += votesPerBlock) writePage(at);
-      }
-      if (change === "vote" || change === "undo") {
-        const index = history.length - Number(change === "vote");
-        if (change === "undo" && index % votesPerBlock === 0) writes.push(votes.delete([key, index]));
-        else writePage(index - (index % votesPerBlock));
-      }
-      if (change === "clear") writes.push(votes.delete(range(key)));
+    writes.push(library.put(metadata, key));
+    if (change === "create" || change === "edit") writes.push(boards.put(board, key));
+    if (change === "create" || change === "edit" || change === "clear")
+      writes.push(baselines.put(baseline, key));
+    // 중첩 객체 수에 비례하는 구조화 복제 비용을 피하고 마지막 묶음만 갱신한다.
+    const writePage = (at: number) => {
+      const page = history.slice(at, at + votesPerBlock);
+      writes.push(votes.put(JSON.stringify(page), [key, at]));
+    };
+    if (change === "create") {
+      for (let at = 0; at < history.length; at += votesPerBlock) writePage(at);
     }
+    if (change === "vote" || change === "undo") {
+      const index = history.length - Number(change === "vote");
+      if (change === "undo" && index % votesPerBlock === 0) writes.push(votes.delete([key, index]));
+      else writePage(index - (index % votesPerBlock));
+    }
+    if (change === "clear") writes.push(votes.delete(range(key)));
     await Promise.all([...writes, tx.done]);
   } catch (error) {
     try {

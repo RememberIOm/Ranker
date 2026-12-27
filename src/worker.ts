@@ -10,10 +10,20 @@ import {
   parseBackup,
   record,
   summarize,
+  validateBoard,
 } from "./domain.ts";
 import { pageSize, type Request, type Snapshot } from "./protocol.ts";
 import { analyze, intervals, ranked, resultOf } from "./rank.ts";
-import { type Change, type Entry, list, read, save, type Version, verifyRevision } from "./storage.ts";
+import {
+  type Change,
+  type Entry,
+  list,
+  read,
+  remove,
+  save,
+  type Version,
+  verifyRevision,
+} from "./storage.ts";
 
 function seed(meta: Entry["metadata"]) {
   return Number.parseInt(meta.key.slice(0, 8), 16) ^ meta.revision;
@@ -37,7 +47,7 @@ function view(s: Session): Snapshot {
     ...metadata,
     board,
     count: history.length,
-    result: resultOf(s.analysis, history.at(-1)?.items.map((i) => i.id) ?? []),
+    result: resultOf(board, s.analysis, history.at(-1)?.items.map((i) => i.id) ?? []),
     last: history.at(-1),
     accumulated: baseline.some((t) => t.rows.length > 0 || t.skipped > 0),
   };
@@ -67,7 +77,7 @@ function active(v: Version) {
     throw Error("랭킹을 다시 열어 주세요.");
   return current;
 }
-async function change(s: Session, action: Action) {
+async function change(s: Session, action: Action, focus?: number) {
   const { entry, tallies } = s;
   const { metadata, history } = entry;
   const board = editBoard(entry.board, action);
@@ -106,7 +116,7 @@ async function change(s: Session, action: Action) {
     title: board.title,
   };
   if (kind === "edit" || kind === "clear") s.baseBytes = baseSize(entry);
-  s.analysis = analyze(board, s.tallies, seed(entry.metadata), s.analysis.cache);
+  s.analysis = analyze(board, s.tallies, seed(entry.metadata), s.analysis.cache, focus);
   return commit(s, kind);
 }
 
@@ -131,7 +141,12 @@ async function run(req: Request) {
       if (req.value.size > limits.bytes) throw Error("백업 용량 한도를 넘었습니다.");
       const data = parseBackup(await req.value.text());
       pending = data;
-      return { title: data.board.title, items: data.board.items.length, votes: data.history.length };
+      return {
+        title: data.board.title,
+        items: data.board.items.length,
+        criteria: data.board.criteria.length,
+        votes: data.history.length,
+      };
     }
     case "cancel":
       pending = undefined;
@@ -146,7 +161,7 @@ async function run(req: Request) {
       const s = active(req.value);
       const original = s.analysis;
       try {
-        return await change(s, req.value.action);
+        return await change(s, req.value.action, req.value.focus);
       } catch (error) {
         current = undefined;
         const saved = await read(req.value.key);
@@ -156,14 +171,24 @@ async function run(req: Request) {
         throw error;
       }
     }
+    case "rename": {
+      // 목록에서 이름만 바꿀 때는 모델을 적합하지 않는다.
+      const entry = await read(req.value.key);
+      entry.board = validateBoard({ ...entry.board, title: req.value.title });
+      if (baseSize(entry) + bytes(entry.history) > limits.bytes)
+        throw Error("백업 용량 한도를 넘었습니다.");
+      entry.metadata = {
+        ...entry.metadata,
+        title: entry.board.title,
+        revision: req.value.revision + 1,
+        updated: Date.now(),
+      };
+      await save(entry, "edit");
+      return list();
+    }
     case "delete": {
-      const { entry } = active(req.value);
-      await save(
-        { ...entry, metadata: { ...entry.metadata, revision: entry.metadata.revision + 1 } },
-        "delete",
-      );
-      current = undefined;
-      return null;
+      await remove(req.value);
+      return list();
     }
     case "rematch": {
       const s = active(req.value);
@@ -176,6 +201,11 @@ async function run(req: Request) {
         s.analysis.match,
       );
       return view(s);
+    }
+    case "recalculate": {
+      await verifyRevision(req.value);
+      current = restore(active(req.value).entry);
+      return view(current);
     }
     case "history": {
       const { history } = active(req.value).entry;

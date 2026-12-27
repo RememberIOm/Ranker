@@ -1,5 +1,6 @@
 {
   "formatter": { "indentStyle": "space", "lineWidth": 105 },
+  "css": { "parser": { "tailwindDirectives": true } },
   "javascript": { "formatter": { "quoteStyle": "double" } },
   "linter": {
     "rules": {

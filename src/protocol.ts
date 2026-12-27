@@ -13,18 +13,22 @@ export type Commands = {
   list: [null, Metadata[]];
   open: [string, Snapshot];
   create: [string, Snapshot];
-  preview: [File, { title: string; items: number; votes: number }];
+  preview: [File, { title: string; items: number; criteria: number; votes: number }];
   cancel: [null, null];
   import: [null, Snapshot];
-  change: [Version & { action: Action }, Snapshot];
+  change: [Version & { action: Action; focus?: number }, Snapshot];
   rematch: [Version & { focus?: number }, Snapshot];
+  recalculate: [Version, Snapshot];
   history: [Version & { page: number }, Vote[]];
   ranking: [Version & { criterion: number }, Row[]];
   intervals: [Version & { criterion: number }, Map<number, number[]>];
   export: [Version, Blob];
-  delete: [Version, null];
+  rename: [Version & { title: string }, Metadata[]];
+  delete: [Version, Metadata[]];
 };
 export type Request = {
   [K in keyof Commands]: { id: number; type: K; value: Commands[K][0] };
 }[keyof Commands];
 export const pageSize = 50;
+export const minEvaluations = 5;
+export const topRank = 5;

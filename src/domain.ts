@@ -18,11 +18,31 @@ const positive = (max: number) => v.pipe(v.number(), v.minValue(0.000001), v.max
 const unique = <T>(list: T[]) => new Set(list).size === list.length;
 const distinct = <T extends { id: number }>(list: T[]) => unique(list.map((x) => x.id));
 const item = v.strictObject({ id, name: text(limits.name) });
-const criterion = v.strictObject({ id, label: text(limits.label), weight: positive(1e6) });
+export const colors = [
+  "red",
+  "orange",
+  "yellow",
+  "green",
+  "teal",
+  "cyan",
+  "blue",
+  "indigo",
+  "purple",
+  "pink",
+  "gray",
+] as const;
+const criterion = v.strictObject({
+  id,
+  label: text(limits.label),
+  weight: positive(1e6),
+  color: v.optional(v.picklist(colors)),
+});
 const settings = v.strictObject({
   title: text(limits.title),
   size: v.picklist([2, 3]),
   blind: v.boolean(),
+  autoSkip: v.optional(v.boolean()),
+  seconds: v.optional(v.pipe(v.number(), v.minValue(0.5), v.maxValue(60))),
   sigma: v.pipe(v.number(), v.minValue(0.1), v.maxValue(10)),
   center: v.pipe(v.number(), v.minValue(0), v.maxValue(1e5)),
   scale: positive(1e4),
@@ -150,8 +170,11 @@ export function editBoard(b: Board, action: Action): Board {
   }
 }
 
+// 항목이 둘뿐이면 비교 방식 설정을 바꾸지 않고 1대1로 진행한다.
+export const matchSize = (b: Board) => (b.items.length === 2 ? 2 : b.size);
+
 export function makeVote(b: Board, ids: number[], answers: (number[][] | null)[]): Vote {
-  if (ids.length !== b.size || answers.length !== b.criteria.length)
+  if (ids.length !== matchSize(b) || answers.length !== b.criteria.length)
     throw Error("모든 기준에 응답해 주세요.");
   const parsed = v.safeParse(event, {
     time: Date.now(),

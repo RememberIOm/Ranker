@@ -2,133 +2,96 @@ import { render } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { Battle } from "./battle.tsx";
 import { call } from "./client.ts";
-import { limits } from "./domain.ts";
-import { Items, Preferences } from "./manage.tsx";
-import type { Snapshot } from "./protocol.ts";
+import { Icon } from "./icon.tsx";
+import { Home, Library, Preview } from "./library.tsx";
+import { Manage } from "./manage.tsx";
+import type { Commands, Snapshot } from "./protocol.ts";
 import { History, Ranking } from "./report.tsx";
 import type { Metadata } from "./storage.ts";
-import { type Controls, version } from "./ui.tsx";
+import { type Controls, Modal, type Navigation, type Tab, tabs, version } from "./ui.tsx";
 import "./style.css";
 
-const tabs = ["대결", "순위", "내역", "관리"] as const;
-type Tab = (typeof tabs)[number];
-type Run = Controls["run"];
+let theme: string | null = null;
+try {
+  theme = localStorage.getItem("color-theme");
+} catch {
+  // 저장소를 차단한 브라우저에서도 테마와 오류 안내를 표시한다.
+}
+document.documentElement.classList.toggle(
+  "dark",
+  theme === "dark" || (!theme && matchMedia("(prefers-color-scheme: dark)").matches),
+);
 
-function Library({
-  list,
-  run,
-  open,
-}: {
-  list: Metadata[];
-  run: Run;
-  open: (s: Snapshot, tab: Tab) => void;
-}) {
+function Header({ go, tab }: { go: Navigation["go"]; tab: Tab }) {
   return (
-    <>
-      <div class="hero">
-        <div>
-          <small class="eyebrow">MY RANKINGS</small>
-          <h1>내 랭킹</h1>
-          <p>둘씩 또는 셋씩 비교해 나만의 순위를 만들어 보세요.</p>
-        </div>
-        <div class="podium" aria-hidden="true">
-          <span>2</span>
-          <span>1</span>
-          <span>3</span>
-        </div>
-      </div>
-      <section class="create">
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const title = String(new FormData(e.currentTarget).get("title"));
-            run(async () => open(await call("create", title), "관리"));
-          }}
+    <header class="sticky [@media(max-height:32rem)]:static top-0 z-40 border-b border-zinc-200/70 bg-zinc-50/85 backdrop-blur-md dark:border-zinc-800/70 dark:bg-zinc-950/85">
+      <nav
+        aria-label="주요 메뉴"
+        class="mx-auto flex min-h-16 w-full max-w-6xl flex-wrap items-center justify-between px-4 sm:px-6"
+      >
+        <button
+          type="button"
+          class="flex h-16 items-center gap-2 font-display text-xl font-extrabold tracking-tight text-zinc-900 dark:text-white"
+          onClick={() => go("홈")}
         >
-          <label>
-            새 랭킹 이름
-            <input
-              name="title"
-              placeholder="예) 다시 가고 싶은 여행지"
-              required
-              maxLength={limits.title}
-            />
-          </label>
-          <button type="submit" class="primary">
-            ＋ 만들기
-          </button>
-        </form>
-        <label class="upload">
-          JSON 백업 불러오기
-          <input
-            type="file"
-            accept=".json,application/json"
-            onChange={(e) => {
-              const file = e.currentTarget.files?.[0];
-              e.currentTarget.value = "";
-              if (file)
-                run(async () => {
-                  const p = await call("preview", file);
-                  if (
-                    confirm(
-                      `‘${p.title}’ · 항목 ${p.items}개 · 상세 내역 ${p.votes}건\n새 랭킹으로 불러올까요?`,
-                    )
-                  )
-                    open(await call("import", null), "순위");
-                  else await call("cancel", null);
-                });
-            }}
-          />
-        </label>
-      </section>
-      {list.length > 0 && (
-        <div class="library">
-          <h2>
-            저장한 랭킹 <small>{list.length}</small>
-          </h2>
-          {list.map((meta) => (
+          <span class="flex size-8 items-center justify-center rounded-lg bg-linear-to-br from-violet-600 to-fuchsia-600 text-white shadow-sm">
+            <Icon name="swords" cls="size-4.5" />
+          </span>
+          Ranker
+        </button>
+        <div class="order-last flex w-full items-center gap-1 pb-2 md:order-none md:w-auto md:pb-0">
+          {tabs.map((t) => (
             <button
-              class="entry line"
+              key={t}
               type="button"
-              key={meta.key}
-              onClick={() =>
-                run(async () => {
-                  const next = await call("open", meta.key);
-                  open(next, next.result.match.length ? "순위" : "관리");
-                })
-              }
+              class="nav-link flex-1 justify-center whitespace-nowrap max-sm:px-1"
+              aria-current={tab === t ? "page" : undefined}
+              onClick={() => go(t)}
             >
-              <span>
-                <strong>{meta.title}</strong>
-                <small>
-                  {new Date(meta.updated).toLocaleString("ko-KR")} 수정 · 상세 내역 {meta.count}건
-                </small>
-              </span>
-              <span>열기 ↗</span>
+              {t}
             </button>
           ))}
         </div>
-      )}
-      <p class="note">
-        이 브라우저에만 저장됩니다. 사이트 데이터를 지우거나 기기를 바꾸기 전에 관리에서 JSON 백업을 받아
-        두세요.
-      </p>
-    </>
+        <button
+          class="icon-btn"
+          type="button"
+          aria-label="테마 전환"
+          title="테마 전환"
+          onClick={() => {
+            const dark = document.documentElement.classList.toggle("dark");
+            try {
+              localStorage.setItem("color-theme", dark ? "dark" : "light");
+            } catch {
+              // 이 탭에서만 테마를 바꾼다.
+            }
+          }}
+        >
+          <Icon name="light" cls="hidden size-5 dark:block" />
+          <Icon name="dark" cls="size-5 dark:hidden" />
+        </button>
+      </nav>
+    </header>
   );
 }
 
 function App() {
   const [list, setList] = useState<Metadata[]>([]);
+  const [active, setActive] = useState<string>();
   const [state, setState] = useState<Snapshot>();
-  const [tab, setTab] = useState<Tab>("관리");
+  const [tab, setTab] = useState<Tab>("홈");
+  const [focus, setFocus] = useState<number>();
+  const [preview, setPreview] = useState<Commands["preview"][1]>();
+  const [question, setQuestion] = useState<{ message: string; ok: () => void }>();
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(true);
   const lock = useRef(false);
-  const run: Run = async (job) => {
+  const run: Navigation["run"] = async (job) => {
     if (lock.current) return;
     lock.current = true;
     setBusy(true);
     setError("");
+    setNotice("");
     try {
       await job();
     } catch (e) {
@@ -138,140 +101,177 @@ function App() {
       lock.current = false;
     }
   };
-  function open(s: Snapshot, selected: Tab) {
-    history.replaceState(null, "", `#${s.key}`);
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 3000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  function open(s: Snapshot | undefined, selected: Tab, focused?: number) {
+    history.replaceState(null, "", s ? `#${s.key}` : location.pathname);
     setState(s);
+    if (s) setActive(s.key);
+    setFocus(focused);
     setTab(selected);
-    window.scrollTo(0, 0);
+    setPreview(undefined);
+    window.scrollTo({ top: 0, behavior: "instant" });
   }
-  async function library() {
-    history.replaceState(null, "", location.pathname);
-    setList(await call("list", null));
-    setState(undefined);
+  function refresh(rows: Metadata[]) {
+    setList(rows);
+    setActive((key) => (rows.some((m) => m.key === key) ? key : rows[0]?.key));
   }
-  // 주소에는 탭에서 연 랭킹만 남긴다. 해시 조각은 HTTP 요청에 포함되지 않는다.
   useEffect(() => {
     run(async () => {
       const key = location.hash.slice(1);
       if (key) {
         const s = await call("open", key);
         open(s, s.result.match.length ? "대결" : "관리");
-      } else await library();
+      } else refresh(await call("list", null));
     });
   }, []);
+  function go(target: Tab) {
+    run(async () => {
+      if (preview) await call("cancel", null);
+      if (target === "홈" || target === "내 랭킹" || !active) {
+        refresh(await call("list", null));
+        open(undefined, target === "홈" ? "홈" : "내 랭킹");
+      } else open(state ?? (await call("open", active)), target);
+    });
+  }
+  const nav: Navigation = {
+    go,
+    run,
+    ask: (message, ok) => setQuestion({ message, ok }),
+    notify: setNotice,
+    restore: (file) =>
+      run(async () => {
+        setPreview(await call("preview", file));
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }),
+  };
   function workspace(s: Snapshot) {
     const props: Controls = {
+      ...nav,
       state: s,
-      run,
+      recalculate: () =>
+        run(async () => {
+          setState(await call("recalculate", version(s)));
+          setNotice("점수를 다시 계산했습니다.");
+        }),
+      focus,
       change: (action, after) =>
         run(async () => {
-          const next = await call("change", { ...version(s), action });
+          const next = await call("change", { ...version(s), action, focus });
           setState(next);
           after?.(next);
         }),
-      play: (focus) => run(async () => open(await call("rematch", { ...version(s), focus }), "대결")),
+      play: (id) =>
+        run(async () => open(await call("rematch", { ...version(s), focus: id }), "대결", id)),
     };
-    return (
-      <>
-        <div class="heading">
-          <button type="button" class="link" onClick={() => run(library)}>
-            ← 내 랭킹
-          </button>
-          <h1>{s.board.title}</h1>
-          <small>
-            항목 {s.board.items.length}개 · 기준 {s.board.criteria.length}개 ·{" "}
-            {s.board.size === 2 ? "1대1" : "3개 비교"}
-          </small>
-        </div>
-        <nav>
-          {tabs.map((t) => (
-            <button
-              key={t}
-              type="button"
-              aria-current={t === tab ? "page" : undefined}
-              onClick={() => {
-                setTab(t);
-                setError("");
-              }}
-            >
-              {t}
-            </button>
-          ))}
-        </nav>
-        {tab === "관리" && (
-          <>
-            <Items {...props} />
-            <Preferences {...props} />
-            <section>
-              <h2>데이터</h2>
-              <p>JSON 파일에는 이름과 투표 내역이 포함됩니다. 안전한 곳에 보관하세요.</p>
-              <div class="line">
-                <button
-                  type="button"
-                  onClick={() =>
-                    run(async () => {
-                      const file = await call("export", version(s));
-                      const link = document.createElement("a");
-                      link.href = URL.createObjectURL(file);
-                      link.download = `${s.board.title}.json`;
-                      link.click();
-                      setTimeout(() => URL.revokeObjectURL(link.href), 10000);
-                    })
-                  }
-                >
-                  JSON 백업 받기
-                </button>
-                <button
-                  type="button"
-                  class="danger"
-                  onClick={() => {
-                    if (
-                      confirm(
-                        `‘${s.board.title}’의 모든 항목과 투표를 이 브라우저에서 삭제할까요? 되돌릴 수 없습니다.`,
-                      )
-                    )
-                      run(async () => {
-                        await call("delete", version(s));
-                        await library();
-                      });
-                  }}
-                >
-                  랭킹 삭제
-                </button>
-              </div>
-            </section>
-          </>
-        )}
-        {tab === "대결" && <Battle {...props} />}
-        {tab === "순위" && <Ranking {...props} />}
-        {tab === "내역" && <History {...props} />}
-      </>
-    );
+    switch (tab) {
+      case "대결":
+        return <Battle {...props} />;
+      case "랭킹":
+        return <Ranking {...props} />;
+      case "내역":
+        return <History {...props} />;
+      default:
+        return <Manage {...props} />;
+    }
   }
+  useEffect(() => {
+    document.title = [
+      preview ? "백업 불러오기 확인" : tab === "홈" ? "" : tab,
+      state?.board.title,
+      "Ranker",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+  }, [tab, preview, state?.board.title]);
   return (
     <>
-      <header>
-        <div class="line">
-          <button class="brand" type="button" onClick={() => run(library)} disabled={busy}>
-            <img src="/mark.svg" width="34" height="34" alt="" />
-            Ranker
-          </button>
-          <small class="local" role="status">
-            {busy ? "처리 중…" : "이 브라우저에 저장"}
-          </small>
+      <button type="button" class="skip-link" onClick={() => document.getElementById("main")?.focus()}>
+        본문으로 건너뛰기
+      </button>
+      <Header go={go} tab={tab} />
+      <main
+        id="main"
+        tabIndex={-1}
+        inert={busy}
+        aria-busy={busy}
+        class="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-6"
+      >
+        {preview && (
+          <Preview
+            data={preview}
+            state={state}
+            cancel={() =>
+              run(async () => {
+                await call("cancel", null);
+                setPreview(undefined);
+              })
+            }
+            accept={() => run(async () => open(await call("import", null), "랭킹"))}
+          />
+        )}
+        <div hidden={!!preview}>
+          {state ? (
+            workspace(state)
+          ) : tab === "내 랭킹" ? (
+            <Library {...nav} active={active} list={list} open={open} refresh={refresh} />
+          ) : (
+            <Home {...nav} active={active} open={open} />
+          )}
         </div>
-      </header>
-      {error && (
-        <div class="alert" role="alert">
-          <span>{error}</span>
-          <button type="button" onClick={() => setError("")}>
-            닫기
-          </button>
-        </div>
-      )}
-      <main inert={busy} aria-busy={busy}>
-        {state ? workspace(state) : <Library list={list} open={open} run={run} />}
       </main>
+      <footer class="border-t border-zinc-200/70 py-6 text-center text-xs text-zinc-500 dark:border-zinc-800/70">
+        Ranker ·{" "}
+        <a
+          href="https://github.com/RememberIOm/Ranker"
+          class="underline hover:text-zinc-700 dark:hover:text-zinc-300"
+        >
+          소스 코드
+        </a>{" "}
+        · AGPL-3.0
+      </footer>
+      <div class="pointer-events-none fixed top-20 right-4 z-50 max-w-[calc(100%-2rem)]">
+        {error && (
+          <div class="toast toast-error animate-toast-in" role="alert">
+            {error}
+            <button type="button" class="shrink-0 font-bold" onClick={() => setError("")}>
+              닫기
+            </button>
+          </div>
+        )}
+        <div role="status">
+          {busy ? (
+            <span class="toast card animate-fade-in [animation-delay:250ms]">처리 중…</span>
+          ) : (
+            notice && (
+              <div class="toast toast-success animate-toast-in pointer-events-none">{notice}</div>
+            )
+          )}
+        </div>
+      </div>
+      {question && (
+        <Modal title="확인" cls="max-w-sm" close={() => setQuestion(undefined)}>
+          <p class="text-sm leading-relaxed whitespace-pre-line">{question.message}</p>
+          <div class="mt-6 flex justify-end gap-2">
+            <button type="button" class="btn-secondary" onClick={() => setQuestion(undefined)}>
+              취소
+            </button>
+            <button
+              type="button"
+              class="btn-primary"
+              onClick={() => {
+                setQuestion(undefined);
+                question.ok();
+              }}
+            >
+              확인
+            </button>
+          </div>
+        </Modal>
+      )}
     </>
   );
 }
