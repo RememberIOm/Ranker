@@ -200,7 +200,7 @@ class TestVoteHistory:
         await vote(session)
         expected = deepcopy(session.items)
         raw = await session.export_json()
-        preview = session.preview_import(raw)
+        preview = await session.stage_import(raw)
         assert preview["history"] == 1
         await session.import_json(raw)
         assert len(await fetch_events(session.session_id)) == 1

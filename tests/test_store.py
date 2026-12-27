@@ -18,7 +18,7 @@ class TestStoreValidation:
         session = await store_factory(session_id)
         store._get_lock(session_id)
 
-        await store.delete_session(session.session_id)
+        assert await store.delete_board_session(session.session_id, "test-library")
 
         assert await store.open_store(session_id) is None
         assert session_id not in store._locks
@@ -82,7 +82,7 @@ class TestCascadeDelete:
         s = await store_factory(session_id)
         await s.add_items(["Alpha", "Beta"])
 
-        await store.delete_session(session_id)
+        assert await store.delete_board_session(session_id, "test-library")
 
         assert await store.open_store(session_id) is None
         db = database.get_db()
@@ -129,7 +129,7 @@ class TestStorageRecovery:
     ) -> None:
         sid = store_with_items.session_id
         stale = await store.open_store(sid)
-        await store.delete_session(sid)
+        assert await store.delete_board_session(sid, "test-library")
         with pytest.raises(database.StaleSessionError):
             await stale.update_settings({"result_auto_skip": True})
         assert await store.open_store(sid) is None
@@ -190,10 +190,10 @@ class TestStorageRecovery:
         self, store_with_items: store.DataStore
     ) -> None:
         raw = await store_with_items.export_json()
-        await store_with_items.stage_import(raw)
+        preview = await store_with_items.stage_import(raw)
         await store_with_items.add_items(["New"])
         with pytest.raises(store.StaleImportError):
-            await store_with_items.apply_staged_import()
+            await store_with_items.apply_staged_import(preview["preview_id"])
         assert len(store_with_items.items) == 3
 
     async def test_database_error_is_reported_as_save_error(
@@ -217,7 +217,7 @@ class TestStorageRecovery:
             raise sqlite3.OperationalError("disk I/O error on reload")
 
         monkeypatch.setattr(database, "save_session_data", fail_save)
-        monkeypatch.setattr(store_with_items, "_read_snapshot", fail_read)
+        monkeypatch.setattr(database, "read_session", fail_read)
         with pytest.raises(store.SessionSaveError):
             await store_with_items.add_items(["Failure"])
 
@@ -225,7 +225,9 @@ class TestStorageRecovery:
         self, store_with_items: store.DataStore
     ) -> None:
         raw = await store_with_items.export_json()
-        await store.delete_session(store_with_items.session_id)
+        assert await store.delete_board_session(
+            store_with_items.session_id, "test-library"
+        )
         with pytest.raises(database.StaleSessionError):
             await store_with_items.stage_import(raw)
 
@@ -267,3 +269,36 @@ class TestStorageRecovery:
             await session._save_to_db()
         reloaded = await store.open_store(session.session_id)
         assert await reloaded.export_json() == original
+
+
+async def test_history_page_reads_revision_and_events_together(store_with_items):
+    stale = await store.open_store(store_with_items.session_id)
+    await vote(store_with_items)
+    page = await database.history_page(stale.session_id, 1)
+    assert page["total"] == 1
+    assert page["revision"] == store_with_items.revision
+    await stale.undo_last_vote(page["revision"])
+    assert (await database.history_page(stale.session_id, 1))["last_event_id"] is None
+
+
+async def test_form_version_is_rechecked_after_waiting_for_write_lock(store_with_items):
+    first = store_with_items
+    second = await store.open_store(first.session_id)
+    second.pin_snapshot(first.snapshot)
+    await first.rename_item(1, "수정한 이름")
+    with pytest.raises(database.StaleSessionError):
+        await second.delete_item(1)
+    loaded = await store.open_store(first.session_id)
+    assert loaded.get_item(1)["name"] == "수정한 이름"
+
+
+async def test_item_limit_counts_deleted_opponents_only_after_a_vote(store_with_items):
+    s = store_with_items
+    await vote(s)
+    await s.delete_item(2)
+    with pytest.raises(store.ItemLimitError):
+        await s.add_items(["새 항목"] * (MAX_ITEMS - 1))
+    assert len(s.items) == 1
+    await s.set_criteria([])
+    await s.add_items(["새 항목"] * (MAX_ITEMS - 1))
+    assert len(s.items) == MAX_ITEMS

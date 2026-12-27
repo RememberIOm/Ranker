@@ -1,5 +1,6 @@
 {% from "partials/_criteria_row.html" import criteria_row %}
     <form id="criteria-form" action="/manage/criteria" method="post" hx-post="/manage/criteria" hx-target="this" hx-swap="outerHTML" class="mt-5">
+      {% include "partials/snapshot.html" %}
       <div id="criteria-rows" class="flex flex-col gap-3">
         {% for c in criteria %}{{ criteria_row(c) }}{% endfor %}
       </div>

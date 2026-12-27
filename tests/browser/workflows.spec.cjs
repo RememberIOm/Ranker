@@ -14,10 +14,17 @@ function approxItems(items) {
   return items.map(item => ({ ...item, mu: close(item.mu), sigma_sq: close(item.sigma_sq) }));
 }
 
+async function postForm(page, path, { form = {} } = {}) {
+  const html = await (await page.request.get('/manage?tab=settings')).text();
+  const snapshot = html.match(/name="snapshot" value="([^"]+)"/)[1];
+  const response = await page.request.post(path, { form: { snapshot, ...form } });
+  expect(response.ok()).toBeTruthy();
+}
+
 async function setup(page, threeWay = false) {
   await page.request.post('/start');
-  await page.request.post('/manage/add-bulk', { form: { names: 'Alpha\nBeta\nGamma' } });
-  if (threeWay) await page.request.post('/manage/settings', { form: { battle_mode: '3way', blind_mode: 'on' } });
+  await postForm(page, '/manage/add-bulk', { form: { names: 'Alpha\nBeta\nGamma' } });
+  if (threeWay) await postForm(page, '/manage/settings', { form: { battle_mode: '3way', blind_mode: 'on' } });
   await page.goto('/battle');
 }
 
@@ -126,7 +133,7 @@ test('목록 수정 뒤 포커스는 목록에 남고, 실패한 요청은 다�
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   await page.request.post('/start');
-  await page.request.post('/manage/add', { form: { name: 'Alpha' } });
+  await postForm(page, '/manage/add', { form: { name: 'Alpha' } });
   await page.goto('/manage');
   const list = page.locator('#item-list');
   // 저장한 행이 바뀌어 사라지므로 포커스를 목록 안에 다시 둡니다.
@@ -156,7 +163,7 @@ test('백업 미리보기 후 교체', async ({ page }) => {
   const errors = watchErrors(page);
   await setup(page);
   const backup = await (await page.request.get('/manage/export')).text();
-  await page.request.post('/manage/add', { form: { name: '나중에 추가한 항목' } });
+  await postForm(page, '/manage/add', { form: { name: '나중에 추가한 항목' } });
   await page.goto('/manage?tab=data');
   await page.locator('input[type="file"]').setInputFiles({ name: 'backup.json', mimeType: 'application/json', buffer: Buffer.from(backup) });
   await page.locator('#import-form button[type="submit"]').click();
@@ -179,7 +186,7 @@ test('새 모델의 동률 응답은 한 건이며 기록 정리 후에도 다�
   expect(before.schema_version).toBe(4);
   expect(before.criteria[0].battles).toBe(1);
   expect(before.observations.story[0].count).toBe(1);
-  await page.request.post('/history/clear');
+  await postForm(page, '/history/clear');
   await page.goto('/history');
   await page.getByText('현재 설정으로 다시 계산', { exact: true }).click();
   await page.getByRole('button', { name: '다시 계산', exact: true }).click();
@@ -195,10 +202,10 @@ test('새 모델의 동률 응답은 한 건이며 기록 정리 후에도 다�
 test('비블라인드 확률과 설정에 삭제된 휴리스틱이 노출되지 않음', async ({ page }) => {
   const errors = watchErrors(page);
   await setup(page, true);
-  await page.request.post('/manage/settings', { form: { battle_mode: '3way' } });
+  await postForm(page, '/manage/settings', { form: { battle_mode: '3way' } });
   await page.goto('/battle');
   await expect(page.locator('[aria-label*="상대 강도"]')).toHaveCount(0);
-  await page.request.post('/manage/settings', { form: { battle_mode: '2way' } });
+  await postForm(page, '/manage/settings', { form: { battle_mode: '2way' } });
   await page.goto('/battle');
   await expect(page.locator('#battle-state')).toHaveAttribute('data-battle-mode', '2way');
   await expect(page.locator('main')).not.toContainText('NaN');
@@ -237,5 +244,29 @@ test('주요 화면에서 스크립트·CSP 오류가 없음', async ({ page }) 
   }
   await page.goto('/ranking');
   await expect(page.locator('#distributionChart')).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test('관리 폼을 연속으로 저장하면 새 버전으로 계속 작업할 수 있음', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.request.post('/start');
+  await page.goto('/manage');
+  const field = page.getByRole('textbox', { name: '추가할 항목 이름' });
+  for (const name of ['첫째', '둘째', '셋째']) {
+    await field.fill(name);
+    await field.press('Enter');
+    await expect(page.locator('#item-list')).toContainText(name);
+    await expect(field).toHaveValue('');
+  }
+  await page.goto('/manage?tab=settings');
+  const version = page.locator('#snapshot-settings');
+  for (const mode of ['3way', '2way']) {
+    const previous = await version.inputValue();
+    await page.getByText(mode === '3way' ? '3개 비교' : '1대1', { exact: true }).click();
+    await page.locator('form[action="/manage/settings"] button[type="submit"]').click();
+    await expect(version).not.toHaveValue(previous);
+    const backup = await (await page.request.get('/manage/export')).json();
+    expect(backup.settings.battle_mode).toBe(mode);
+  }
   expect(errors).toEqual([]);
 });

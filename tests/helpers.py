@@ -34,3 +34,12 @@ def approx_items(items: list[dict]) -> list[dict]:
         }
         for item in items
     ]
+
+
+async def post_form(client, url, *, data=None, **kwargs):
+    """일반 폼처럼 현재 랭킹 화면의 버전을 함께 보냅니다."""
+    import re
+
+    page = await client.get("/manage?tab=settings")
+    snapshot = re.search(r'name="snapshot" value="([^"]+)"', page.text)[1]
+    return await client.post(url, data={"snapshot": snapshot, **(data or {})}, **kwargs)

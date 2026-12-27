@@ -21,7 +21,7 @@ import numpy as np
 from scipy.special import expit, softmax
 
 from ranker.rating_engine import ALGORITHM_VERSION, fit_rankings, predict_pairs
-from ranker.services import select_match
+from ranker.services import RECENT_VOTES, select_match
 
 
 class SimulationStore:
@@ -49,8 +49,8 @@ class SimulationStore:
     def response_rate(self, key):
         return (sum(self.observations[key].values()) + 1) / (self.exposures[key] + 2)
 
-    def recent_votes(self, limit=5):
-        return self.events[-limit:][::-1]
+    def recent_votes(self):
+        return self.events[-RECENT_VOTES:][::-1]
 
     def refit(self):
         start = time.perf_counter()

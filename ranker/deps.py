@@ -3,11 +3,11 @@
 import re
 from typing import Annotated
 
-from fastapi import Cookie, Depends, Request, UploadFile
+from fastapi import Cookie, Depends, Form, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 
 from ranker import database
-from ranker.schemas import MAX_BACKUP_BYTES
+from ranker.schemas import BACKUP_SCHEMA_VERSION, MAX_BACKUP_BYTES
 from ranker.store import DataStore, InvalidSessionDataError, open_store
 from ranker.template_env import templates
 
@@ -61,43 +61,40 @@ async def get_active_session_id(request: Request) -> str | None:
     return session_id
 
 
-async def get_session_store(
-    request: Request,
-    session_id: str | None = None,
-) -> DataStore | None:
-    """쿠키의 랭킹을 엽니다. 없거나 손상되었으면 None입니다.
-
-    연 랭킹은 요청 상태에 기록해 응답에서 세션 쿠키 만료를 연장합니다.
-    """
-    if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
-        return None
-    try:
-        store = await open_store(session_id)
-    except InvalidSessionDataError:
-        return None
-    if store is not None:
-        request.state.session_id = session_id
-    return store
-
-
 async def require_store(
     request: Request,
     session_id: Annotated[str | None, Cookie()] = None,
 ) -> DataStore:
-    store = await get_session_store(request, session_id)
+    """없는 랭킹은 첫 화면으로 보내고, 저장 데이터 오류는 사용자에게 알립니다."""
+    if not session_id or not _SESSION_ID_RE.fullmatch(session_id):
+        raise RequiresSessionException()
+    store = await open_store(session_id)
     if store is None:
         raise RequiresSessionException()
+    request.state.session_id = session_id
     return store
 
 
 StoreDep = Annotated[DataStore, Depends(require_store)]
 
 
+async def require_snapshot(
+    store: StoreDep, snapshot: Annotated[str, Form()]
+) -> DataStore:
+    store.pin_snapshot(snapshot)
+    return store
+
+
+FormStoreDep = Annotated[DataStore, Depends(require_snapshot)]
+
+
 async def read_backup_upload(file: UploadFile) -> str:
     """UTF-8 백업 파일을 한도 안에서 읽습니다."""
     raw = await file.read(MAX_BACKUP_BYTES + 1)
     if len(raw) > MAX_BACKUP_BYTES:
-        raise UploadTooLargeError("64MB 이하의 백업 파일만 불러올 수 있습니다.")
+        raise UploadTooLargeError(
+            f"{MAX_BACKUP_BYTES / 2**20:g}MiB 이하의 백업 파일만 불러올 수 있습니다."
+        )
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -108,4 +105,4 @@ def import_error_message(exc: Exception) -> str:
     """검증 실패 원인 중 사용자가 고칠 수 있는 설명만 보여줍니다."""
     if isinstance(exc, InvalidSessionDataError):
         return str(exc)
-    return "백업 파일을 읽을 수 없습니다. Ranker에서 받은 백업 파일(형식 4)인지 확인하세요."
+    return f"백업 파일을 읽을 수 없습니다. Ranker에서 받은 백업 파일(형식 {BACKUP_SCHEMA_VERSION})인지 확인하세요."

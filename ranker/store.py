@@ -1,20 +1,22 @@
 """랭킹 하나의 상태와 변경. 투표 기록은 요청마다 읽지 않고 내역·취소·백업에서만 읽습니다."""
 
 import asyncio
-import json
+import hashlib
 import logging
 import secrets
 import sqlite3
 import time
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from copy import deepcopy
-from itertools import groupby
+from operator import itemgetter
 from typing import Any
 from weakref import WeakValueDictionary
 
-from ranker import database
+from ranker import backup, database
+from ranker.backup import InvalidSessionDataError
+from ranker.ballots import MAX_ID, ballot_ranking
 from ranker.database import (
     BackupLimitError,
     EventChanges,
@@ -24,21 +26,18 @@ from ranker.database import (
 )
 from ranker.rating_engine import (
     Posterior,
-    ballot_ranking,
     fit_rankings,
     restore_posterior,
 )
 from ranker.schemas import (
     MAX_ITEMS,
-    BackupModel,
     BattleVoteRequest,
     SessionDataModel,
     SettingsModel,
     ThreeWayBattleVoteRequest,
-    VotePayloadModel,
     vote_ids,
 )
-from ranker.services import display_rating, display_uncertainty
+from ranker.services import RECENT_VOTES, display_rating, display_uncertainty
 
 __all__ = [
     "BackupLimitError",
@@ -55,7 +54,6 @@ __all__ = [
     "create_store",
     "create_store_from_import",
     "delete_board_session",
-    "delete_session",
     "open_store",
 ]
 
@@ -65,17 +63,6 @@ PENDING_IMPORT_TTL_SECONDS = 3600
 # 항목 1,500개면 기준 하나의 Cholesky 인자가 18MiB입니다. 512MB VM에서 기준이
 # 많아도 넘치지 않도록 요청마다 이 크기까지만 인자를 보관합니다.
 POSTERIOR_CACHE_BYTES = 128 * 2**20
-BACKUP_SCHEMA_VERSION = 4
-# 백업에 그대로 들어가는 상태. 평점 모형은 관측에서 다시 계산합니다.
-_BACKUP_KEYS = (
-    "settings",
-    "criteria",
-    "items",
-    "next_item_id",
-    "observations",
-    "exposures",
-)
-
 # asyncio.Lock은 실행 중인 이벤트 루프 안에서 생성해야 하므로 lazy init합니다.
 # 세션 락과 DB 커넥션은 단일 uvicorn 워커에서 사용합니다.
 _locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -91,10 +78,6 @@ class StaleBattleRoundError(RuntimeError):
 
 class BattleItemNotFoundError(LookupError):
     """대결 중인 항목을 찾을 수 없습니다."""
-
-
-class InvalidSessionDataError(ValueError):
-    """저장된 데이터나 백업을 현재 형식으로 읽을 수 없습니다."""
 
 
 class StaleImportError(RuntimeError):
@@ -113,14 +96,9 @@ def _get_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
-def _dumps(value: Any) -> str:
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+def snapshot_id(session_id: str, revision: int) -> str:
+    """쿠키로 선택한 랭킹과 화면에 표시한 버전을 함께 식별합니다."""
+    return hashlib.sha256(f"{session_id}:{revision}".encode()).hexdigest()
 
 
 class DataStore:
@@ -130,7 +108,9 @@ class DataStore:
         self._session_id = session_id
         self._data: dict[str, Any] = {}
         self._items_by_id: dict[int, dict[str, Any]] = {}
+        self._saved_rows: database.SessionRows = {}
         self._created_at = 0.0
+        self._pinned = False
         self._revision: int | None = None
         self._recent: list[dict[str, Any]] | None = None
         self._events = EventChanges()
@@ -148,6 +128,18 @@ class DataStore:
         """마지막으로 읽거나 저장한 랭킹 상태의 버전입니다."""
         return self._revision
 
+    @property
+    def snapshot(self) -> str:
+        return snapshot_id(self.session_id, self.revision)
+
+    def pin_snapshot(self, snapshot: str) -> None:
+        """폼을 렌더링한 버전에서만 변경을 허용합니다."""
+        if snapshot != self.snapshot:
+            raise StaleSessionError(
+                "열려 있는 랭킹이나 내용이 바뀌었습니다. 새로고침하세요."
+            )
+        self._pinned = True
+
     # --- Loading and saving ---
 
     async def _load(self) -> bool:
@@ -158,8 +150,13 @@ class DataStore:
         self._posterior_cache.clear()
         self._events = EventChanges()
         self._recent = None
-        async with transaction(write=False) as db:
-            return await self._read_snapshot(db)
+        snapshot = await database.read_session(self.session_id)
+        if snapshot is None:
+            return False
+        self._revision, self._created_at, self._data = snapshot
+        self._saved_rows = database.session_rows(self._data)
+        self._rebuild_item_index()
+        return True
 
     async def _reload(self) -> None:
         if not await self._load():
@@ -179,102 +176,28 @@ class DataStore:
                 row = await cursor.fetchone()
             current = row is not None and row["revision"] == self._revision
             if current:
-                self._data["active_round"] = await self._read_active_round(db)
+                self._data["active_round"] = await database.read_active_round(
+                    db, self.session_id
+                )
         if not current:
+            if self._pinned:
+                raise StaleSessionError("랭킹이 바뀌었습니다. 새로고침하세요.")
             await self._reload()
-
-    async def _read_active_round(self, db) -> dict[str, Any] | None:
-        async with db.execute(
-            "SELECT token, item1_id, item2_id, item3_id, issued_at "
-            "FROM active_rounds WHERE session_id = ?",
-            (self._session_id,),
-        ) as cursor:
-            active = await cursor.fetchone()
-        if active is None:
-            return None
-        return {key: value for key, value in dict(active).items() if value is not None}
-
-    async def _read_snapshot(self, db) -> bool:
-        sid = (self._session_id,)
-        async with db.execute(
-            "SELECT settings, created_at, revision, next_item_id FROM sessions WHERE id = ?",
-            sid,
-        ) as cursor:
-            row = await cursor.fetchone()
-        if row is None:
-            return False
-        self._revision = row["revision"]
-        self._created_at = row["created_at"]
-        data: dict[str, Any] = {
-            "settings": json.loads(row["settings"]),
-            "next_item_id": row["next_item_id"],
-            "active_round": await self._read_active_round(db),
-        }
-        async with db.execute(
-            "SELECT key, label, color, weight, battles, draws "
-            "FROM criteria WHERE session_id = ? ORDER BY sort_order",
-            sid,
-        ) as cursor:
-            data["criteria"] = [dict(r) for r in await cursor.fetchall()]
-        async with db.execute(
-            "SELECT i.id, i.name, i.matches_played, "
-            "       r.criterion_key, r.mu, r.sigma_sq, r.criterion_matches "
-            "FROM items i "
-            "LEFT JOIN item_ratings r ON i.session_id = r.session_id AND i.id = r.item_id "
-            "WHERE i.session_id = ? ORDER BY i.id, r.criterion_key",
-            sid,
-        ) as cursor:
-            rows = await cursor.fetchall()
-        data["items"] = []
-        for item_id, group in groupby(rows, key=lambda r: r["id"]):
-            group = list(group)
-            rated = [r for r in group if r["criterion_key"] is not None]
-            data["items"].append(
-                {
-                    "id": item_id,
-                    "name": group[0]["name"],
-                    "matches_played": group[0]["matches_played"],
-                    "mu": {r["criterion_key"]: r["mu"] for r in rated},
-                    "sigma_sq": {r["criterion_key"]: r["sigma_sq"] for r in rated},
-                    "criterion_matches": {
-                        r["criterion_key"]: r["criterion_matches"] for r in rated
-                    },
-                }
-            )
-        async with db.execute(
-            "SELECT state FROM ranking_models WHERE session_id = ?", sid
-        ) as cursor:
-            model = await cursor.fetchone()
-        if model is None:
-            raise InvalidSessionDataError(
-                "저장된 랭킹을 읽을 수 없습니다. 백업 파일을 불러와 복구하세요."
-            )
-        data.update(json.loads(model["state"]))
-        for obs_rows in data.get("observations", {}).values():
-            for obs_row in obs_rows:
-                obs_row["groups"] = tuple(tuple(group) for group in obs_row["groups"])
-        self._data = data
-        self._rebuild_item_index()
-        return True
-
-    def _core(self) -> dict[str, Any]:
-        """백업에 들어가는 현재 상태. 곧바로 직렬화하는 용도라 복사하지 않습니다."""
-        return {key: self._data[key] for key in _BACKUP_KEYS}
 
     async def _save_to_db(self, board: tuple[str, str] | None = None) -> None:
         """검증한 상태와 투표 기록 변경을 단일 트랜잭션으로 기록합니다."""
-        self._data = SessionDataModel.model_validate(self._data).model_dump(
-            mode="python"
-        )
-        self._rebuild_item_index()
         try:
-            self._revision = await database.save_session_data(
+            (
+                self._revision,
+                self._data,
+                self._saved_rows,
+            ) = await database.save_session_data(
                 self._session_id,
                 self._data,
                 created_at=self._created_at,
                 expected_revision=self._revision,
                 events=self._events,
-                core_bytes=len(_dumps(self._core()).encode()),
+                previous=self._saved_rows,
                 board=board,
             )
         except (OSError, sqlite3.Error) as exc:
@@ -284,6 +207,9 @@ class DataStore:
             raise SessionSaveError(
                 "저장하지 못했습니다. 잠시 후 다시 시도하세요."
             ) from exc
+        self._rebuild_item_index()
+        if self._events.undo is not None or self._events.replace is not None:
+            self._recent = None
         self._events = EventChanges()
 
     @asynccontextmanager
@@ -319,7 +245,8 @@ class DataStore:
 
     @property
     def active_round(self) -> dict[str, Any] | None:
-        return deepcopy(self._data["active_round"])
+        active = self._data["active_round"]
+        return active.copy() if active else None
 
     def get_item(self, item_id: int) -> dict[str, Any] | None:
         return self._items_by_id.get(item_id)
@@ -327,14 +254,16 @@ class DataStore:
     async def ensure_recent_votes(self) -> None:
         """대진 선택이 필요할 때만 최근 투표 다섯 건을 읽습니다."""
         if self._recent is None:
-            self._recent = await database.fetch_recent_votes(self._session_id)
+            self._recent = await database.fetch_recent_votes(
+                self._session_id, RECENT_VOTES
+            )
 
     def recent_votes(self) -> list[dict[str, Any]]:
         """취소되지 않은 최근 투표 다섯 건의 대결 구성입니다."""
-        return deepcopy(self._recent or [])
+        return list(self._recent or ())
 
     def response_rate(self, key: str) -> float:
-        answered = sum(row["count"] for row in self._data["observations"].get(key, []))
+        answered = next(c["battles"] for c in self.criteria if c["key"] == key)
         return (answered + 1) / (self._data["exposures"].get(key, 0) + 2)
 
     def posterior(self, key: str) -> Posterior:
@@ -366,25 +295,6 @@ class DataStore:
         used = sum(p.factor.nbytes for p in self._posterior_cache.values())
         if used + posterior.factor.nbytes <= POSTERIOR_CACHE_BYTES:
             self._posterior_cache[key] = posterior
-
-    async def history_page(self, page: int, size: int = 50) -> dict[str, Any]:
-        total = await database.count_events(self._session_id)
-        pages = max(1, -(-total // size))
-        page = min(max(1, page), pages)
-        events = await database.fetch_events(
-            self._session_id, limit=size, offset=(page - 1) * size, newest_first=True
-        )
-        last = await database.fetch_events(
-            self._session_id, limit=1, newest_first=True, active_only=True
-        )
-        return {
-            "events": events,
-            "page": page,
-            "pages": pages,
-            "total": total,
-            "last_event_id": last[0]["id"] if last else None,
-            "revision": self._revision,
-        }
 
     # --- Settings, criteria and items ---
 
@@ -457,12 +367,18 @@ class DataStore:
         if not names:
             return 0
         async with self._mutation():
-            if len(self.items) + len(names) > MAX_ITEMS:
+            if (
+                any(
+                    len(self._items_by_id.keys() | set(state["item_ids"])) + len(names)
+                    > MAX_ITEMS
+                    for state in self._data["posteriors"].values()
+                )
+                or len(self.items) + len(names) > MAX_ITEMS
+            ):
                 raise ItemLimitError(
-                    f"항목은 랭킹마다 {MAX_ITEMS:,}개까지 넣을 수 있습니다."
+                    f"기준별로 현재 항목과 삭제된 대결 상대를 합쳐 {MAX_ITEMS:,}개까지 저장할 수 있습니다."
                 )
             self.items.extend(self._new_item(name) for name in names)
-            self._rebuild_item_index()
             await self._save_to_db()
         return len(names)
 
@@ -481,7 +397,6 @@ class DataStore:
             if not self.get_item(item_id):
                 return False
             self._data["items"] = [i for i in self.items if i["id"] != item_id]
-            self._rebuild_item_index()
             active = self._data["active_round"]
             if active and item_id in vote_ids(active):
                 self._data["active_round"] = None
@@ -495,113 +410,43 @@ class DataStore:
         async with _get_lock(self._session_id):
             await self._refresh()
             history = await database.fetch_events(self._session_id)
-            payload = {
-                "schema_version": BACKUP_SCHEMA_VERSION,
-                **deepcopy(self._core()),
-                "history": history,
-            }
-        return await asyncio.to_thread(_dumps, payload)
-
-    @staticmethod
-    def parse_import(raw: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        """백업 형식 4를 검증하고 (현재 상태, 투표 기록)을 반환합니다."""
-
-        def reject_constant(value: str):
-            raise InvalidSessionDataError("백업 파일에 올바르지 않은 숫자가 있습니다.")
-
-        parsed = json.loads(raw, parse_constant=reject_constant)
-        if (
-            not isinstance(parsed, dict)
-            or parsed.get("schema_version") != BACKUP_SCHEMA_VERSION
-        ):
-            raise InvalidSessionDataError("형식 4 백업 파일만 불러올 수 있습니다.")
-        dumped = BackupModel.model_validate(parsed).model_dump(mode="python")
-        data = {key: dumped[key] for key in _BACKUP_KEYS}
-        history = dumped["history"]
-        if len({e["id"] for e in history}) != len(history):
-            raise InvalidSessionDataError("백업 파일의 투표 내역이 올바르지 않습니다.")
-        history.sort(key=lambda e: e["id"])
-
-        item_ids = {item["id"] for item in data["items"]}
-        criterion_keys = {c["key"] for c in data["criteria"]}
-        active_counts: Counter = Counter()
-        active_exposures: Counter = Counter()
-        active_item_ballots: Counter = Counter()
-        for event in history:
-            payload = event["payload"]
-            ids = vote_ids(payload)
-            if event["archived"]:
-                continue
-            if not set(ids) <= item_ids or set(payload["votes"]) != criterion_keys:
-                raise InvalidSessionDataError(
-                    "백업 파일의 투표 내역이 올바르지 않습니다."
-                )
-            if event["undone"]:
-                continue
-            answered = False
-            for key, vote in payload["votes"].items():
-                active_exposures[key] += 1
-                ranking = ballot_ranking(ids, vote)
-                if ranking is not None:
-                    active_counts[key, ranking] += 1
-                    answered = True
-            if answered:
-                active_item_ballots.update(ids)
-        # 취소 가능한 기록이 보존된 관측보다 많으면 취소가 관측을 음수로 만듭니다.
-        available = {
-            key: Counter({row["groups"]: row["count"] for row in rows})
-            for key, rows in data["observations"].items()
-        }
-        if (
-            any(
-                count > available.get(key, Counter())[ranking]
-                for (key, ranking), count in active_counts.items()
+            return await asyncio.to_thread(
+                backup.dumps, backup.export_payload(self._data, history)
             )
-            or any(
-                count > data["exposures"].get(key, 0)
-                for key, count in active_exposures.items()
-            )
-            or any(
-                active_item_ballots[item["id"]] > item["matches_played"]
-                for item in data["items"]
-            )
-        ):
-            raise InvalidSessionDataError("백업 파일의 투표 내역이 올바르지 않습니다.")
-        return data, history
-
-    @staticmethod
-    def preview_import(raw: str) -> dict[str, int]:
-        data, history = DataStore.parse_import(raw)
-        return {
-            "items": len(data["items"]),
-            "criteria": len(data["criteria"]),
-            "history": len(history),
-        }
 
     async def _replace_with(
         self, data: dict[str, Any], history: list[dict[str, Any]]
     ) -> None:
         self._data = {**data, "posteriors": {}, "active_round": None}
-        self._rebuild_item_index()
         self._posterior_cache.clear()
         self._events.replace = history
         await self._refit({c["key"] for c in self.criteria})
 
     async def import_json(self, raw: str) -> None:
         """검증한 백업으로 현재 랭킹을 교체합니다."""
-        data, history = await asyncio.to_thread(self.parse_import, raw)
+        data, history = await asyncio.to_thread(backup.parse_import, raw)
         async with self._mutation():
             await self._replace_with(data, history)
             await self._save_to_db()
 
-    async def stage_import(self, raw: str) -> dict[str, int]:
+    def _preview_id(self, raw: str, created_at: float) -> str:
+        """한 랭킹의 특정 버전에서 미리 본 파일만 확인할 수 있게 합니다."""
+        digest = hashlib.sha256(
+            f"{self.session_id}:{self.revision}:{created_at}:".encode()
+        )
+        digest.update(raw.encode())
+        return digest.hexdigest()
+
+    async def stage_import(self, raw: str) -> dict[str, int | str]:
         """백업을 검증해 보관하고, 확인하면 같은 상태에서만 교체합니다."""
-        preview = await asyncio.to_thread(self.preview_import, raw)
+        preview = await asyncio.to_thread(backup.preview_import, raw)
         async with _get_lock(self._session_id):
             await self._refresh()
+            created_at = time.time()
+            preview_id = await asyncio.to_thread(self._preview_id, raw, created_at)
             try:
                 await database.stage_pending_import(
-                    self._session_id, self._revision, raw, time.time()
+                    self._session_id, self._revision, raw, created_at
                 )
             except (OSError, sqlite3.Error) as exc:
                 logger.error(
@@ -610,9 +455,13 @@ class DataStore:
                 raise SessionSaveError(
                     "저장하지 못했습니다. 잠시 후 다시 시도하세요."
                 ) from exc
-        return preview
+            return {
+                **preview,
+                "preview_id": preview_id,
+                "current_history": await database.count_events(self.session_id),
+            }
 
-    async def apply_staged_import(self) -> None:
+    async def apply_staged_import(self, preview_id: str) -> None:
         """저장에 성공해야 미리보기가 사라지므로, 적용이 실패하면 다시 확인할 수 있습니다."""
         async with self._mutation():
             async with (
@@ -627,12 +476,16 @@ class DataStore:
                 row is None
                 or row["revision"] != self._revision
                 or row["created_at"] < time.time() - PENDING_IMPORT_TTL_SECONDS
+                or preview_id
+                != await asyncio.to_thread(
+                    self._preview_id, row["raw"], row["created_at"]
+                )
             ):
                 raise StaleImportError(
-                    "확인하는 사이에 랭킹이 바뀌었거나 확인 시간이 지났습니다. "
+                    "확인하는 사이에 랭킹이나 파일이 바뀌었거나 확인 시간이 지났습니다. "
                     "파일을 다시 불러오세요."
                 )
-            data, history = await asyncio.to_thread(self.parse_import, row["raw"])
+            data, history = await asyncio.to_thread(backup.parse_import, row["raw"])
             await self._replace_with(data, history)
             await self._save_to_db()
 
@@ -693,6 +546,8 @@ class DataStore:
         """세션 락 안에서 진행 중인 대결을 재사용하거나 새 라운드를 발급합니다."""
         async with _get_lock(self._session_id):
             await self._refresh()
+            if not self.criteria:
+                return None
             three_way = self.settings["battle_mode"] == "3way" and len(self.items) >= 3
             size = 3 if three_way else 2
             reused = self.reusable_round(size, focus_id)
@@ -718,58 +573,54 @@ class DataStore:
 
     def _change_observation(self, key: str, ranking, amount: int) -> None:
         rows = self._data["observations"].setdefault(key, [])
-        for row in rows:
-            if row["groups"] == ranking:
-                row["count"] += amount
-                if row["count"] < 0:
-                    raise InvalidSessionDataError(
-                        "투표 내역과 점수 데이터가 맞지 않아 취소하지 못했습니다."
-                    )
-                if row["count"] == 0:
-                    rows.remove(row)
-                return
-        if amount < 0:
+        pos = bisect_left(rows, ranking, key=itemgetter("groups"))
+        if pos < len(rows) and rows[pos]["groups"] == ranking:
+            rows[pos]["count"] += amount
+            if not rows[pos]["count"]:
+                rows.pop(pos)
+        elif amount > 0:
+            rows.insert(pos, {"groups": ranking, "count": amount})
+        else:
             raise InvalidSessionDataError(
                 "투표 내역과 점수 데이터가 맞지 않아 취소하지 못했습니다."
             )
-        rows.append({"groups": ranking, "count": amount})
-        rows.sort(key=lambda row: row["groups"])
 
     async def _refit(self, keys: set[str]) -> None:
         """보존된 모든 순위 응답을 설정된 사전분포에서 다시 적합합니다."""
         sigma = self.settings["initial_sigma"]
-        observations = {
-            key: deepcopy(self._data["observations"].get(key, [])) for key in keys
-        }
-        starts = {key: self._data["posteriors"].get(key) for key in keys}
 
-        def calculate(key: str) -> tuple[Posterior, dict[int, float]]:
-            rows = observations[key]
+        def calculate(rows, start):
             posterior = fit_rankings(
-                [row["groups"] for row in rows],
-                counts=[row["count"] for row in rows],
+                (row["groups"] for row in rows),
+                counts=(row["count"] for row in rows),
                 initial_sigma=sigma,
-                start=starts[key],
+                start=start,
             )
-            return posterior, posterior.marginal_variances()
-
-        # 기준 하나씩 적합해 Cholesky 인자가 한꺼번에 쌓이지 않게 합니다.
-        # 중간에 실패하면 _mutation이 저장된 상태로 되돌립니다.
-        for key in sorted(keys):
-            posterior, variances = await asyncio.to_thread(calculate, key)
-            self._data["posteriors"][key] = posterior.to_dict()
-            self._cache_posterior(key, posterior)
-            counts: Counter = Counter()
-            draws = 0
-            rows = observations[key]
+            counts = Counter()
+            battles = draws = 0
             for row in rows:
+                count = row["count"]
+                battles += count
+                if any(len(group) > 1 for group in row["groups"]):
+                    draws += count
                 for group in row["groups"]:
                     for iid in group:
-                        counts[iid] += row["count"]
-                if any(len(group) > 1 for group in row["groups"]):
-                    draws += row["count"]
-            criterion = next(c for c in self.criteria if c["key"] == key)
-            criterion["battles"] = sum(row["count"] for row in rows)
+                        counts[iid] += count
+            return posterior, posterior.marginal_variances(), counts, battles, draws
+
+        # 세션 락을 보유하므로 관측을 복사할 필요가 없습니다. 기준별로 하나씩 적합합니다.
+        for criterion in self.criteria:
+            key = criterion["key"]
+            if key not in keys:
+                continue
+            posterior, variances, counts, battles, draws = await asyncio.to_thread(
+                calculate,
+                self._data["observations"].get(key, []),
+                self._data["posteriors"].get(key),
+            )
+            self._data["posteriors"][key] = posterior.to_dict()
+            self._cache_posterior(key, posterior)
+            criterion["battles"] = battles
             criterion["draws"] = draws
             for item in self.items:
                 iid = item["id"]
@@ -804,7 +655,10 @@ class DataStore:
             old = {iid: dict(self.get_item(iid)["mu"]) for iid in ids}
             answered = {key for key, ranking in rankings.items() if ranking is not None}
             for key, ranking in rankings.items():
-                self._data["exposures"][key] = self._data["exposures"].get(key, 0) + 1
+                exposures = self._data["exposures"].get(key, 0)
+                if exposures >= MAX_ID:
+                    raise BackupLimitError("대결 노출 수 한도에 도달했습니다.")
+                self._data["exposures"][key] = exposures + 1
                 if ranking is not None:
                     self._change_observation(key, ranking, 1)
             await self._refit(answered)
@@ -815,12 +669,12 @@ class DataStore:
                 self._criterion_result(criterion, ids, rankings, old, payload.votes)
                 for criterion in self.criteria
             ]
-            stored = VotePayloadModel(
-                item1_id=ids[0],
-                item2_id=ids[1],
-                item3_id=ids[2] if len(ids) == 3 else None,
-                votes=payload.votes,
-            ).model_dump(mode="python")
+            stored = {
+                "item1_id": ids[0],
+                "item2_id": ids[1],
+                "item3_id": ids[2] if len(ids) == 3 else None,
+                "votes": payload.votes.copy(),
+            }
             self._events.insert = {
                 "mode": "3way" if len(ids) == 3 else "2way",
                 "created_at": time.time(),
@@ -833,7 +687,7 @@ class DataStore:
             self._data["active_round"] = None
             await self._save_to_db()
             if self._recent is not None:
-                self._recent = [stored, *self._recent][:5]
+                self._recent = [stored, *self._recent][:RECENT_VOTES]
         response = {"results": results}
         for index, iid in enumerate(ids, 1):
             response[f"a{index}_id"] = iid
@@ -891,12 +745,9 @@ class DataStore:
                 raise StaleBattleRoundError(
                     "이미 취소되었거나 투표 내역이 바뀌었습니다. 새로고침하세요."
                 )
-            last = await database.fetch_events(
-                self._session_id, limit=1, newest_first=True, active_only=True
-            )
-            if not last:
+            event = await database.last_active_event(self.session_id)
+            if event is None:
                 raise StaleBattleRoundError("취소할 투표가 없습니다.")
-            event = last[0]
             ids = vote_ids(event["payload"])
             answered = set()
             for key, vote in event["payload"]["votes"].items():
@@ -966,13 +817,6 @@ async def create_store_from_import(
     async with _get_lock(session_id):
         await store._save_to_db(board=(library, name))
     return store
-
-
-async def delete_session(session_id: str) -> None:
-    """진행 중인 세션 명령 뒤에 삭제하고 새 저장은 revision으로 차단합니다."""
-    async with _get_lock(session_id), transaction() as db:
-        await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-    database.clear_event_stats(session_id)
 
 
 async def delete_board_session(session_id: str, library: str) -> bool:

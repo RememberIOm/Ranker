@@ -3,11 +3,13 @@
 from datetime import UTC, datetime
 from typing import Annotated
 
-from fastapi import APIRouter, Form, Request
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 
-from ranker.deps import StoreDep
+from ranker import database
+from ranker.deps import FormStoreDep, RequiresSessionException, get_active_session_id
 from ranker.schemas import vote_ids
+from ranker.store import snapshot_id
 from ranker.template_env import templates
 
 router = APIRouter(prefix="/history", tags=["history"])
@@ -38,9 +40,13 @@ def _summaries(event: dict) -> list[str]:
 
 @router.get("", response_class=HTMLResponse)
 async def history_page(
-    request: Request, store: StoreDep, page: int = 1
+    request: Request,
+    session_id: Annotated[str | None, Depends(get_active_session_id)],
+    page: int = 1,
 ) -> HTMLResponse:
-    result = await store.history_page(page)
+    if session_id is None:
+        raise RequiresSessionException()
+    result = await database.history_page(session_id, page)
     events = []
     for event in result["events"]:
         dt = datetime.fromtimestamp(event["created_at"], UTC)
@@ -56,23 +62,29 @@ async def history_page(
             }
         )
     return templates.TemplateResponse(
-        request, "history.html", {**result, "events": events}
+        request,
+        "history.html",
+        {
+            **result,
+            "events": events,
+            "snapshot": snapshot_id(session_id, result["revision"]),
+        },
     )
 
 
 @router.post("/undo")
-async def undo_vote(revision: Annotated[int, Form()], store: StoreDep) -> Response:
-    await store.undo_last_vote(revision)
+async def undo_vote(store: FormStoreDep) -> Response:
+    await store.undo_last_vote(store.revision)
     return RedirectResponse("/history", status_code=303)
 
 
 @router.post("/recalculate")
-async def recalculate(store: StoreDep) -> Response:
+async def recalculate(store: FormStoreDep) -> Response:
     await store.recalculate_ratings()
     return RedirectResponse("/ranking", status_code=303)
 
 
 @router.post("/clear")
-async def clear_history(store: StoreDep) -> Response:
+async def clear_history(store: FormStoreDep) -> Response:
     await store.clear_history()
     return RedirectResponse("/history", status_code=303)

@@ -12,13 +12,20 @@ from pydantic import (
     model_validator,
 )
 
-from ranker.rating_engine import ALGORITHM_VERSION, ballot_ranking, canonical_ranking
+from ranker.ballots import MAX_ID, ballot_ranking, canonical_ranking
+from ranker.rating_engine import (
+    ALGORITHM_VERSION,
+    MAX_ITEMS,
+)
 
+BACKUP_SCHEMA_VERSION = 4
+MAX_CRITERIA = 64
+MAX_CRITERION_KEY_LENGTH = 100
+MAX_NAME_LENGTH = 500
+MAX_LABEL_LENGTH = 200
+MAX_BOARD_NAME_LENGTH = 100
 MAX_BACKUP_BYTES = 64 * 1024 * 1024
 MAX_HISTORY_EVENTS = 100_000
-MAX_ID = 2**63 - 1
-# Each criterion factors a dense matrix over every item it has seen.
-MAX_ITEMS = 1_500
 
 CRITERION_COLORS = frozendict(
     red="#ef4444",
@@ -94,8 +101,10 @@ class SettingsModel(BaseModel):
 class CriterionModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    key: str = Field(min_length=1, max_length=100, pattern=r"^[a-z0-9_]+$")
-    label: str = Field(min_length=1, max_length=200)
+    key: str = Field(
+        min_length=1, max_length=MAX_CRITERION_KEY_LENGTH, pattern=r"^[a-z0-9_]+$"
+    )
+    label: str = Field(min_length=1, max_length=MAX_LABEL_LENGTH)
     color: CriterionColor = "gray"
     weight: float = Field(default=1.0, gt=0.0, le=1_000_000)
     battles: int = Field(default=0, ge=0, le=MAX_ID)
@@ -131,7 +140,7 @@ class ItemModel(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: int = Field(ge=1, le=MAX_ID)
-    name: str = Field(min_length=1, max_length=500)
+    name: str = Field(min_length=1, max_length=MAX_NAME_LENGTH)
     mu: dict[str, Annotated[float, Field(ge=-1_000_000, le=1_000_000)]] = Field(
         default_factory=dict
     )
@@ -217,7 +226,7 @@ class _CoreSessionModel(BaseModel):
 
     settings: SettingsModel = Field(default_factory=SettingsModel)
     criteria: list[CriterionModel] = Field(
-        default_factory=_default_criteria, max_length=64
+        default_factory=_default_criteria, max_length=MAX_CRITERIA
     )
     items: list[ItemModel] = Field(default_factory=list, max_length=MAX_ITEMS)
     observations: dict[str, list[ObservationModel]] = Field(default_factory=dict)
@@ -263,13 +272,16 @@ class _CoreSessionModel(BaseModel):
                         f"item {item.id}에 정의되지 않은 {field_name} key가 있습니다: {sorted(unknown)}"
                     )
 
-        used = item_ids | {
-            *group
-            for rows in self.observations.values()
-            for row in rows
-            for group in row.groups
-        }
-        if used and self.next_item_id <= max(used):
+        # 각 기준은 삭제된 상대와 새 항목까지 한 행렬에서 적합할 수 있어야 합니다.
+        largest_id = max(item_ids, default=0)
+        for rows in self.observations.values():
+            seen = {*group for row in rows for group in row.groups}
+            if len(item_ids | seen) > MAX_ITEMS:
+                raise ValueError(
+                    f"기준별로 현재 항목과 삭제된 대결 상대를 합쳐 {MAX_ITEMS:,}개까지 저장할 수 있습니다."
+                )
+            largest_id = max(largest_id, max(seen, default=0))
+        if self.next_item_id <= largest_id:
             raise ValueError("next_item_id는 사용된 항목 ID보다 커야 합니다.")
         return self
 
@@ -333,9 +345,7 @@ class VotePayloadModel(BaseModel):
     item1_id: int = Field(ge=1, le=MAX_ID)
     item2_id: int = Field(ge=1, le=MAX_ID)
     item3_id: int | None = Field(default=None, ge=1, le=MAX_ID)
-    votes: dict[str, VoteChoice | dict[str, ThreeWayRole] | Literal["skip"]] = Field(
-        min_length=1
-    )
+    votes: dict[str, VoteChoice | dict[str, ThreeWayRole]] = Field(min_length=1)
 
     @property
     def ids(self) -> list[int]:
@@ -344,8 +354,9 @@ class VotePayloadModel(BaseModel):
 
     @model_validator(mode="after")
     def validate_ballots(self) -> VotePayloadModel:
+        ids = self.ids
         for vote in self.votes.values():
-            ballot_ranking(self.ids, vote)
+            ballot_ranking(ids, vote)
         return self
 
 
@@ -360,8 +371,8 @@ class VoteEventModel(BaseModel):
     undone: bool = False
     archived: bool = False
     payload: VotePayloadModel
-    names: dict[str, Annotated[str, Field(max_length=500)]]
-    labels: dict[str, Annotated[str, Field(max_length=200)]]
+    names: dict[str, Annotated[str, Field(max_length=MAX_NAME_LENGTH)]]
+    labels: dict[str, Annotated[str, Field(max_length=MAX_LABEL_LENGTH)]]
 
     @model_validator(mode="after")
     def validate_shape(self) -> VoteEventModel:
@@ -377,9 +388,9 @@ class VoteEventModel(BaseModel):
 class BackupModel(_CoreSessionModel):
     """Backup format 4. Posteriors are derived and refitted on import."""
 
-    schema_version: Literal[4]
+    schema_version: Literal[BACKUP_SCHEMA_VERSION]
     settings: SettingsModel
-    criteria: list[CriterionModel] = Field(max_length=64)
+    criteria: list[CriterionModel] = Field(max_length=MAX_CRITERIA)
     items: list[ItemModel] = Field(max_length=MAX_ITEMS)
     next_item_id: int = Field(ge=1, le=MAX_ID)
     observations: dict[str, list[ObservationModel]]

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from ranker.backup import parse_import
 from ranker.boards import create_board
 from ranker.cookies import session_cookie_header
 from ranker.database import close_db, init_db
@@ -31,9 +32,9 @@ from ranker.rating_engine import FitConvergenceError
 from ranker.routers import battle, collections, history, manage, ranking
 from ranker.schemas import MAX_BACKUP_BYTES
 from ranker.store import (
+    PENDING_IMPORT_TTL_SECONDS,
     BackupLimitError,
     BattleItemNotFoundError,
-    DataStore,
     InvalidBattleVoteError,
     InvalidSessionDataError,
     ItemLimitError,
@@ -58,7 +59,7 @@ async def lifespan(app: FastAPI):
 
     async def periodic_cleanup():
         while True:
-            await asyncio.sleep(3600)
+            await asyncio.sleep(PENDING_IMPORT_TTL_SECONDS)
             try:
                 await cleanup_pending_imports()
             except Exception:
@@ -204,10 +205,19 @@ class BodyLimitMiddleware:
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         limit = self.LARGE if scope["path"] in self.UPLOAD_PATHS else self.SMALL
-        too_large = error_response(Request(scope), 413, "보낸 데이터가 너무 큽니다.")
+
+        async def too_large():
+            response = error_response(Request(scope), 413, "보낸 데이터가 너무 큽니다.")
+            await response(scope, receive, send)
+
         length = dict(scope["headers"]).get(b"content-length")
-        if length is not None and (not length.isdigit() or int(length) > limit):
-            return await too_large(scope, receive, send)
+        if length is not None:
+            try:
+                oversized = not length.isdigit() or int(length) > limit
+            except ValueError:
+                oversized = True
+            if oversized:
+                return await too_large()
 
         received = 0
         rejected = False
@@ -236,7 +246,7 @@ class BodyLimitMiddleware:
             if not rejected:
                 raise
         if rejected and not started:
-            await too_large(scope, receive, send)
+            await too_large()
 
 
 class SessionCookieMiddleware:
@@ -303,10 +313,10 @@ async def upload_session(request: Request, file: Annotated[UploadFile, File()]):
     """백업 파일로 새 랭킹을 만듭니다."""
     try:
         raw = await read_backup_upload(file)
-        imported = await asyncio.to_thread(DataStore.parse_import, raw)
+        imported = await asyncio.to_thread(parse_import, raw)
     except UploadTooLargeError as exc:
         return error_response(request, 413, str(exc), back_url="/")
-    except (ValueError, ValidationError) as exc:
+    except ValueError as exc:
         return error_response(request, 400, import_error_message(exc), back_url="/")
     response = RedirectResponse(url="/battle", status_code=303)
     await create_board(request, response, "불러온 랭킹", imported=imported)

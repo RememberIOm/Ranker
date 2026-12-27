@@ -11,19 +11,19 @@
 
   <form action="/ranking" method="get" class="mb-5 flex flex-wrap items-end gap-3">
     <input type="hidden" name="sort_by" value="{{ sort_by }}">
-    <label class="block min-w-0 flex-1"><span class="field-label">항목 검색</span><input type="search" name="q" value="{{ q | default('') }}" placeholder="이름으로 검색" class="field-input"></label>
+    <label class="block min-w-0 flex-1"><span class="field-label">항목 검색</span><input type="search" name="q" value="{{ q }}" placeholder="이름으로 검색" class="field-input"></label>
     <label class="block"><span class="field-label">표시할 항목</span><select name="filter" class="field-input">
-      {% for value, label in [('all', '전체'), ('uncertain', '평가 부족'), ('top', '상위 5위')] %}<option value="{{ value }}" {% if filter | default('all') == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
+      {% for value, label in [('all', '전체'), ('uncertain', '평가 부족'), ('top', '상위 ' ~ TOP_RANK ~ '위')] %}<option value="{{ value }}" {% if filter == value %}selected{% endif %}>{{ label }}</option>{% endfor %}
     </select></label>
     <button type="submit" class="btn-primary">적용</button>
   </form>
-  <p class="mb-5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">종합 점수는 기준별 점수에 가중치를 반영한 평균입니다. ±는 점수 오차 범위이고, 순위 옆 숫자는 90% 확률로 예상되는 순위 구간입니다. 한 기준이라도 투표가 5번 미만이면 ‘평가 부족’으로 표시합니다.{% if adjacent_confidence is not none %} 인접한 두 순위가 맞을 확률은 평균 {{ (adjacent_confidence * 100) | round | int }}%입니다.{% endif %}</p>
+  <p class="mb-5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">종합 점수는 기준별 점수에 가중치를 반영한 평균입니다. ±는 점수 오차 범위이고, 순위 옆 숫자는 90% 확률로 예상되는 순위 구간입니다. 한 기준이라도 투표가 {{ MIN_EVALUATIONS }}번 미만이면 ‘평가 부족’으로 표시합니다.{% if adjacent_confidence is not none %} 인접한 두 순위가 맞을 확률은 평균 {{ (adjacent_confidence * 100) | round | int }}%입니다.{% endif %}</p>
   <nav class="mb-6 flex gap-2 overflow-x-auto pb-1 scrollbar-hide" aria-label="랭킹 정렬">
-    <a href="/ranking?sort_by=total&amp;q={{ q | default('') | urlencode }}&amp;filter={{ filter | default('all') }}"
+    <a href="/ranking?sort_by=total&amp;q={{ q | urlencode }}&amp;filter={{ filter }}"
        class="inline-flex min-h-11 shrink-0 items-center rounded-full px-4 text-sm font-bold transition {{ 'bg-violet-600 text-white shadow-sm' if sort_by == 'total' else 'border border-zinc-300 bg-white text-zinc-600 hover:border-violet-400 hover:text-violet-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-violet-500 dark:hover:text-violet-300' }}"
        {% if sort_by == 'total' %}aria-current="page"{% endif %}>종합</a>
     {% for c in criteria %}
-    <a href="/ranking?sort_by={{ ('criterion:' ~ c.key) | urlencode }}&amp;q={{ q | default('') | urlencode }}&amp;filter={{ filter | default('all') }}"
+    <a href="/ranking?sort_by={{ ('criterion:' ~ c.key) | urlencode }}&amp;q={{ q | urlencode }}&amp;filter={{ filter }}"
        class="inline-flex min-h-11 shrink-0 items-center rounded-full px-4 text-sm font-bold transition {{ 'bg-' ~ c.color ~ '-600 text-white shadow-sm' if sort_by == 'criterion:' ~ c.key else 'border border-zinc-300 bg-white text-zinc-600 hover:border-violet-400 hover:text-violet-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-violet-500 dark:hover:text-violet-300' }}"
        {% if sort_by == 'criterion:' ~ c.key %}aria-current="page"{% endif %}>{{ c.label }}</a>
     {% endfor %}
@@ -39,7 +39,7 @@
   {% endif %}
 
   {% if items %}
-  {% set current_ranking_url = '/ranking?sort_by=' ~ (sort_by | urlencode) ~ '&q=' ~ (q | default('') | urlencode) ~ '&filter=' ~ (filter | default('all') | urlencode) %}
+  {% set current_ranking_url = '/ranking?sort_by=' ~ (sort_by | urlencode) ~ '&q=' ~ (q | urlencode) ~ '&filter=' ~ (filter | urlencode) %}
   <div class="card overflow-x-auto">
     <table class="w-full min-w-max text-left text-sm">
       <thead class="border-b border-zinc-200 text-xs font-bold tracking-wide text-zinc-500 uppercase dark:border-zinc-800 dark:text-zinc-400">
@@ -47,12 +47,12 @@
           <th scope="col" class="px-4 py-3.5">#</th>
           <th scope="col" class="px-4 py-3.5">항목</th>
           <th scope="col" class="px-4 py-3.5 text-right">
-            <a href="/ranking?sort_by=total&amp;q={{ q | default('') | urlencode }}&amp;filter={{ filter | default('all') }}" aria-current="{{ 'page' if sort_by == 'total' else 'false' }}"
+            <a href="/ranking?sort_by=total&amp;q={{ q | urlencode }}&amp;filter={{ filter }}" aria-current="{{ 'page' if sort_by == 'total' else 'false' }}"
                class="inline-flex min-h-9 items-center rounded-md px-1.5 hover:text-violet-600 dark:hover:text-violet-400 {{ 'text-violet-600 dark:text-violet-400' if sort_by == 'total' }}">종합</a>
           </th>
           {% for c in criteria %}
           <th scope="col" class="px-4 py-3.5 text-right">
-            <a href="/ranking?sort_by={{ ('criterion:' ~ c.key) | urlencode }}&amp;q={{ q | default('') | urlencode }}&amp;filter={{ filter | default('all') }}" aria-current="{{ 'page' if sort_by == 'criterion:' ~ c.key else 'false' }}"
+            <a href="/ranking?sort_by={{ ('criterion:' ~ c.key) | urlencode }}&amp;q={{ q | urlencode }}&amp;filter={{ filter }}" aria-current="{{ 'page' if sort_by == 'criterion:' ~ c.key else 'false' }}"
                class="inline-flex min-h-9 items-center rounded-md px-1.5 hover:text-violet-600 dark:hover:text-violet-400 {{ 'text-' ~ c.color ~ '-600 dark:text-' ~ c.color ~ '-400' if sort_by == 'criterion:' ~ c.key }}">{{ c.label }}</a>
           </th>
           {% endfor %}
@@ -70,9 +70,10 @@
           <td class="max-w-56 px-4 py-3">
             <span id="rank-view-{{ item.id }}" class="font-semibold break-words">{{ item.name }}</span>
             <form id="rank-edit-{{ item.id }}" action="/manage/edit" method="post" class="hidden items-center gap-2">
+              {% include "partials/snapshot.html" %}
               <input type="hidden" name="item_id" value="{{ item.id }}">
               <input type="hidden" name="redirect_url" value="{{ current_ranking_url }}">
-              <input type="text" name="new_name" value="{{ item.name }}" maxlength="500" required autocomplete="off" class="field-input min-h-9 w-36 px-2.5 text-xs" aria-label="새 이름">
+              <input type="text" name="new_name" value="{{ item.name }}" maxlength="{{ MAX_NAME_LENGTH }}" required autocomplete="off" class="field-input min-h-9 w-36 px-2.5 text-xs" aria-label="새 이름">
               <button type="submit" class="btn-primary min-h-9 px-3 text-xs">저장</button>
               <button type="button" class="btn-ghost min-h-9 px-3 text-xs" data-action="toggle-rank-edit" data-id="{{ item.id }}">취소</button>
             </form>
@@ -99,6 +100,7 @@
               <a href="/battle/focus/{{ item.id }}" role="menuitem" class="menu-item">{{ icon('target', 'w-4 h-4') }} 집중 평가</a>
               <button type="button" role="menuitem" class="menu-item" data-action="toggle-rank-edit" data-id="{{ item.id }}">{{ icon('pencil', 'w-4 h-4') }} 수정</button>
               <form data-confirm-message="'{{ item.name }}' 항목을 삭제할까요?" action="/manage/delete" method="post">
+                {% include "partials/snapshot.html" %}
                 <input type="hidden" name="item_id" value="{{ item.id }}">
                 <input type="hidden" name="redirect_url" value="{{ current_ranking_url }}">
                 <button type="submit" role="menuitem" class="menu-item text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10">{{ icon('trash', 'w-4 h-4') }} 삭제</button>
@@ -112,8 +114,8 @@
   </div>
   {% else %}
   <section class="card w-full px-5 py-12 text-center" role="status">
-    <p class="mb-4 text-zinc-500">{% if total_items | default(0) %}조건에 맞는 항목이 없습니다.{% else %}아직 추가한 항목이 없습니다.{% endif %}</p>
-    <a href="{{ '/ranking' if total_items | default(0) else '/manage?tab=items' }}" class="btn-primary">{{ '필터 초기화' if total_items | default(0) else '항목 추가' }}</a>
+    <p class="mb-4 text-zinc-500">{% if total_items %}조건에 맞는 항목이 없습니다.{% else %}아직 추가한 항목이 없습니다.{% endif %}</p>
+    <a href="{{ '/ranking' if total_items else '/manage?tab=items' }}" class="btn-primary">{{ '필터 초기화' if total_items else '항목 추가' }}</a>
   </section>
   {% endif %}
 </div>

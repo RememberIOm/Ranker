@@ -26,7 +26,7 @@ function loadBattle(mode = '3way') {
   return { context, listeners, submit };
 }
 
-for (const selected of [1, 2, 3]) {
+for (const selected of ['1', '2', '3']) {
   test(`전체 최고 ${selected} 선택은 최하를 추측하지 않는다`, () => {
     const { context: ctx } = loadBattle();
     ctx.quickBest(selected);
@@ -35,7 +35,7 @@ for (const selected of [1, 2, 3]) {
       assert.equal(ctx.votes[key].worst, undefined);
       assert.equal(ctx.isComplete(ctx.votes[key]), false);
     }
-    const worst = selected === 1 ? 2 : 1;
+    const worst = selected === '1' ? '2' : '1';
     ctx.selectItem('quality', worst);
     assert.equal(ctx.votes.quality.worst, worst);
     assert.equal(ctx.isComplete(ctx.votes.quality), true);
@@ -44,7 +44,7 @@ for (const selected of [1, 2, 3]) {
 
 test('명시적으로 나머지 동률을 고르면 동률 역할로 직렬화한다', () => {
   const { context: ctx } = loadBattle();
-  ctx.quickBest(1);
+  ctx.quickBest('1');
   ctx.toggleTied('quality');
   const output = ctx.serializeVotes().quality;
   assert.equal(output['1'], 'best');
@@ -58,9 +58,9 @@ test('3개 비교에서 건너뛰기는 동률과 구별하고 재선택할 수 
   ctx.skipCriterion('quality');
   assert.equal(ctx.isComplete(ctx.votes.quality), true);
   assert.equal(ctx.serializeVotes().quality, 'skip');
-  ctx.selectItem('quality', 2);
+  ctx.selectItem('quality', '2');
   assert.equal(ctx.votes.quality.skip, undefined);
-  assert.equal(ctx.votes.quality.best, 2);
+  assert.equal(ctx.votes.quality.best, '2');
   assert.equal(ctx.isComplete(ctx.votes.quality), false);
 });
 
@@ -76,11 +76,11 @@ test('1대1에서 건너뛰기를 별도 값으로 직렬화하고 다시 누르
 
 test('3개 비교에서 최하만 남은 상태에서도 이것만 최하로 완료할 수 있다', () => {
   const { context: ctx } = loadBattle('3way');
-  ctx.selectItem('quality', 1);
-  ctx.selectItem('quality', 2);
-  ctx.selectItem('quality', 1); // best 해제 -> { worst: 2 }
+  ctx.selectItem('quality', '1');
+  ctx.selectItem('quality', '2');
+  ctx.selectItem('quality', '1'); // best 해제 -> { worst: 2 }
   assert.equal(ctx.votes.quality.best, undefined);
-  assert.equal(ctx.votes.quality.worst, 2);
+  assert.equal(ctx.votes.quality.worst, '2');
   ctx.toggleWorstOnly('quality');
   assert.equal(ctx.isComplete(ctx.votes.quality), true);
   assert.deepEqual(
@@ -139,12 +139,12 @@ test('일반 Enter는 제출하지 않고 Ctrl+Enter만 제출한다', () => {
 
 test('요청 중에는 3개 비교 선택 상태를 바꾸지 않는다', () => {
   const { context: ctx } = loadBattle();
-  ctx.quickBest(1);
+  ctx.quickBest('1');
   ctx.isSubmitting = true;
-  ctx.quickBest(2);
-  ctx.selectItem('quality', 3);
+  ctx.quickBest('2');
+  ctx.selectItem('quality', '3');
   ctx.skipCriterion('quality');
-  assert.equal(ctx.votes.quality.best, 1);
+  assert.equal(ctx.votes.quality.best, '1');
   assert.equal(ctx.votes.quality.worst, undefined);
   assert.equal(ctx.votes.quality.skip, undefined);
 });
@@ -152,7 +152,7 @@ test('요청 중에는 3개 비교 선택 상태를 바꾸지 않는다', () => 
 test('기준 키가 JS 내장 속성 이름이어도 독립적으로 저장한다', () => {
   const { context: ctx } = loadBattle();
   ctx.criteriaKeys = ['__proto__', 'constructor', 'name', 'total'];
-  ctx.quickBest(1);
+  ctx.quickBest('1');
   for (const key of ctx.criteriaKeys) ctx.toggleTied(key);
   const output = JSON.parse(JSON.stringify(ctx.serializeVotes()));
   for (const key of ctx.criteriaKeys) {
@@ -204,3 +204,23 @@ for (const [status, reloads] of [[409, true], [401, true], [422, false]]) {
     assert.equal(ctx.isSubmitting, reloads);
   });
 }
+
+test('3개 비교에서 큰 항목 ID도 반올림 없이 전송한다', async () => {
+  const { context: ctx } = loadBattle();
+  const ids = ['9007199254740992', '9007199254740993', '9007199254740994'];
+  const state = ctx.document.getElementById('battle-state').dataset;
+  [state.item1Id, state.item2Id, state.item3Id] = ids;
+  ctx.readBattleState();
+  ctx.BATTLE_ACTIONS['quick-best']({dataset: {id: ids[1]}});
+  ctx.criteriaKeys.forEach(key => ctx.toggleTied(key));
+  ctx.setBattleBusy = () => {};
+  ctx.applyVoteResponse = () => {};
+  let payload;
+  ctx.fetchWithTimeout = async (_, options) => {
+    payload = JSON.parse(options.body);
+    return {ok: true, text: async () => ''};
+  };
+  await ctx.submitAllVotes();
+  assert.deepEqual([payload.item1_id, payload.item2_id, payload.item3_id], ids);
+  assert.deepEqual(payload.votes.quality, {[ids[0]]: 'tied', [ids[1]]: 'best', [ids[2]]: 'tied'});
+});

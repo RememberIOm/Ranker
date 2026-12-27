@@ -15,79 +15,19 @@ from itertools import combinations
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.integrate import cubature
 from scipy.linalg import LinAlgError, cho_factor, cho_solve, solve_triangular
-from scipy.special import logsumexp, softmax
+from scipy.special import softmax
+
+from ranker.ballots import MAX_ID, Ranking, canonical_ranking
 
 ALGORITHM_VERSION = "gpl-map-v2"
-Ranking = tuple[tuple[int, ...], ...]
-
-
-_BAD_BALLOT = "대결 정보가 올바르지 않습니다. 새로고침한 뒤 다시 투표하세요."
+# 한 기준에서 Cholesky 인자 하나가 약 18 MB가 되는 크기입니다.
+MAX_ITEMS = 1_500
+MAP_TOLERANCE = 1e-13
 
 
 class FitConvergenceError(RuntimeError):
     """A fit must converge before replacing any saved rating."""
-
-
-def canonical_ranking(groups: Iterable[Iterable[int]]) -> Ranking:
-    result = tuple(tuple(sorted(group)) for group in groups)
-    ids = [*group for group in result]
-    if (
-        not result
-        or any(not group for group in result)
-        or len(ids) not in (2, 3)
-        or len(set(ids)) != len(ids)
-        or any(type(i) is not int or not 0 < i <= 2**63 - 1 for i in ids)
-    ):
-        raise ValueError(_BAD_BALLOT)
-    return result
-
-
-def ballot_ranking(ids: list[int], vote: str | dict[str, str]) -> Ranking | None:
-    """Validate UI semantics, including callers that bypass request validation."""
-    if len(ids) not in (2, 3) or len(set(ids)) != len(ids):
-        raise ValueError(_BAD_BALLOT)
-    if vote == "skip":
-        return None
-    if len(ids) == 2:
-        a, b = ids
-        choices = {"1": ((a,), (b,)), "2": ((b,), (a,)), "draw": ((a, b),)}
-        if not isinstance(vote, str) or vote not in choices:
-            raise ValueError(_BAD_BALLOT)
-        return canonical_ranking(choices[vote])
-    if not isinstance(vote, dict):
-        # Callers treat every malformed ballot as a validation error.
-        raise ValueError(_BAD_BALLOT)
-    roles: dict[int, str] = {}
-    for key, role in vote.items():
-        if not isinstance(key, str):
-            raise ValueError(_BAD_BALLOT)
-        try:
-            iid = int(key)
-        except ValueError:
-            raise ValueError(_BAD_BALLOT) from None
-        if (
-            key != str(iid)
-            or iid in roles
-            or iid not in ids
-            or role not in {"best", "worst", "tied"}
-        ):
-            raise ValueError(_BAD_BALLOT)
-        roles[iid] = role
-    best = [i for i, role in roles.items() if role == "best"]
-    worst = [i for i, role in roles.items() if role == "worst"]
-    tied = [i for i, role in roles.items() if role == "tied"]
-    if len(best) == len(worst) == 1 and not tied:
-        middle = [i for i in ids if i not in roles]
-        return canonical_ranking([best, middle, worst])
-    if len(best) == 1 and not worst and len(tied) == 2:
-        return canonical_ranking([best, tied])
-    if len(worst) == 1 and not best and len(tied) == 2:
-        return canonical_ranking([tied, worst])
-    if not best and not worst and len(tied) == 3:
-        return canonical_ranking([tied])
-    raise ValueError("최하 항목이나 동률을 마저 고르세요.")
 
 
 @lru_cache(maxsize=2)
@@ -103,70 +43,96 @@ def choice_features(size: int) -> tuple[tuple[tuple[int, ...], ...], NDArray]:
     return subsets, features
 
 
+@dataclass
+class _ChoiceStages:
+    """남은 항목 수가 같은 단계는 선택지와 특성 행렬을 공유합니다."""
+
+    indices: NDArray
+    features: NDArray
+    selected: NDArray
+    counts: NDArray
+    offsets: NDArray
+
+
+def _feature_covariance(probabilities: NDArray, features: NDArray) -> NDArray:
+    """선택지 특성의 공분산은 단계별 Hessian이자 Fisher 정보입니다."""
+    mean = probabilities @ features
+    second = (features[:, :, None] * features[:, None, :]).reshape(len(features), -1)
+    return (probabilities @ second).reshape(
+        -1, features.shape[1], features.shape[1]
+    ) - mean[:, :, None] * mean[:, None, :]
+
+
 class RankingLikelihood:
-    """Vectorized choice stages, with at most five parameters per stage."""
+    """같은 단계의 모든 관측을 행렬 연산으로 처리합니다."""
 
     def __init__(self, observations: list[tuple[Ranking, int]], prior_variance: float):
         self.item_ids = sorted(
             {*group for groups, _ in observations for group in groups}
         )
+        if len(self.item_ids) > MAX_ITEMS:
+            raise ValueError(
+                f"삭제된 대결 상대를 포함해 기준당 {MAX_ITEMS:,}개까지 계산할 수 있습니다."
+            )
         index = {iid: i for i, iid in enumerate(self.item_ids)}
         n = len(index)
-        self.prior_precision = np.array([1 / prior_variance] * n + [1.0, 1.0])
-        stages = []
+        self.prior_precision = np.full(n + 2, 1 / prior_variance)
+        self.prior_precision[n:] = 1
+        stages = {2: [], 3: []}
         for groups, count in observations:
             remaining = sorted(*group for group in groups)
             for group in groups:
-                if len(remaining) == 1:
-                    break
                 size = len(remaining)
-                subsets, features = choice_features(size)
-                chosen = tuple(remaining.index(i) for i in group)
-                selected = subsets.index(chosen)
-                indices = [index[i] for i in remaining] + [n, n + 1]
-                stages.append((indices, features, selected, count))
+                if size == 1:
+                    break
+                subsets, _ = choice_features(size)
+                selected = subsets.index(tuple(remaining.index(i) for i in group))
+                stages[size].append(
+                    [*(index[i] for i in remaining), n, n + 1, selected, count]
+                )
                 remaining = [i for i in remaining if i not in group]
-        self.indices = np.zeros((len(stages), 5), dtype=int)
-        self.features = np.zeros((len(stages), 7, 5))
-        self.offsets = np.full((len(stages), 7), -np.inf)
-        self.chosen = np.zeros((len(stages), 5))
-        self.counts = np.array([stage[3] for stage in stages], dtype=float)
-        for row, (indices, features, selected, _) in enumerate(stages):
-            width, options = len(indices), len(features)
-            self.indices[row, :width] = indices
-            self.features[row, :options, :width] = features
-            self.offsets[row, :options] = 0
-            self.chosen[row, :width] = features[selected]
-
-    def _probabilities(self, x: NDArray) -> tuple[NDArray, NDArray]:
-        scores = np.einsum("sod,sd->so", self.features, x[self.indices]) + self.offsets
-        return scores, softmax(scores, axis=1)
+        self.batches = []
+        for size, rows in stages.items():
+            if rows:
+                values = np.asarray(rows, dtype=np.int64)
+                self.batches.append(
+                    _ChoiceStages(
+                        values[:, :-2],
+                        choice_features(size)[1],
+                        values[:, -2],
+                        values[:, -1].astype(float),
+                        (values[:, :-2, None] + (n + 2) * values[:, None, :-2]).ravel(),
+                    )
+                )
 
     def value_gradient(self, x: NDArray) -> tuple[float, NDArray]:
-        scores, probs = self._probabilities(x)
-        local = np.einsum("so,sod->sd", probs, self.features) - self.chosen
         gradient = x * self.prior_precision
-        np.add.at(
-            gradient, self.indices.ravel(), (local * self.counts[:, None]).ravel()
-        )
-        observed = np.einsum("sd,sd->s", self.chosen, x[self.indices])
-        value = 0.5 * np.dot(x * self.prior_precision, x)
-        value += np.dot(self.counts, logsumexp(scores, axis=1) - observed)
+        value = 0.5 * (gradient @ x)
+        for batch in self.batches:
+            scores = x[batch.indices] @ batch.features.T
+            scores -= scores.max(axis=1, keepdims=True)
+            selected = np.arange(len(scores)), batch.selected
+            observed = scores[selected]
+            # 로그 정규화 상수와 확률 계산에서 지수 연산을 공유합니다.
+            np.exp(scores, out=scores)
+            totals = scores.sum(axis=1)
+            value += batch.counts @ (np.log(totals) - observed)
+            scores /= totals[:, None]
+            scores[selected] -= 1
+            local = (scores @ batch.features) * batch.counts[:, None]
+            np.add.at(gradient, batch.indices.ravel(), local.ravel())
         return float(value), gradient
 
     def precision(self, x: NDArray) -> NDArray:
-        """Dense Hessian. Random ballots link items so widely that a sparse
-        factorization fills in 40-75% of the matrix and only adds overhead."""
-        _, probs = self._probabilities(x)
-        average = np.einsum("so,sod->sd", probs, self.features)
-        blocks = (
-            np.einsum("so,soi,soj->sij", probs, self.features, self.features)
-            - np.einsum("si,sj->sij", average, average)
-        ) * self.counts[:, None, None]
-        rows = np.broadcast_to(self.indices[:, :, None], blocks.shape)
-        cols = np.broadcast_to(self.indices[:, None, :], blocks.shape)
-        result = np.diag(self.prior_precision)
-        np.add.at(result, (rows, cols), blocks)
+        """Cholesky 분해가 복사 없이 쓸 수 있게 열 우선 순서로 만듭니다."""
+        n = len(x)
+        result = np.zeros((n, n), order="F")
+        np.fill_diagonal(result, self.prior_precision)
+        for batch in self.batches:
+            probs = softmax(x[batch.indices] @ batch.features.T, axis=1)
+            blocks = _feature_covariance(probs, batch.features)
+            blocks *= batch.counts[:, None, None]
+            np.add.at(result.ravel(order="F"), batch.offsets, blocks.ravel())
         return result
 
 
@@ -198,29 +164,37 @@ class Posterior:
         n = len(self.item_ids)
         indices = [self.index.get(i) for i in ids] + [n, n + 1]
         known = [(row, idx) for row, idx in enumerate(indices) if idx is not None]
-        rhs = np.zeros((n + 2, len(known)))
-        rhs[[idx for _, idx in known], np.arange(len(known))] = 1
-        solved = cho_solve((self.factor, True), rhs)
-        result = np.zeros((len(ids) + 2, len(ids) + 2))
         rows, cols = zip(*known, strict=True)
-        result[np.ix_(rows, rows)] = solved[list(cols), :]
+        rhs = np.zeros((n + 2, len(known)), order="F")
+        rhs[list(cols), np.arange(len(known))] = 1
+        # 필요한 열만 L⁻¹에서 구합니다. 이 열들의 내적이 결합 공분산입니다.
+        solved = solve_triangular(
+            self.factor, rhs, lower=True, overwrite_b=True, check_finite=False
+        )
+        result = np.zeros((len(ids) + 2, len(ids) + 2))
+        result[np.ix_(rows, rows)] = solved.T @ solved
         for row, idx in enumerate(indices):
             if idx is None:
                 result[row, row] = self.prior_variance
-        return (result + result.T) / 2
+        return result
 
     def marginal_variances(self) -> dict[int, float]:
-        # With precision = LLᵀ, the covariance diagonal is the column norms of L⁻¹.
-        # Column blocks keep the temporaries far below one n×n array.
-        size = len(self.location)
-        variances = np.empty(size)
-        for start in range(0, size, 256):
-            stop = min(start + 256, size)
-            rhs = np.zeros((size, stop - start))
-            rhs[np.arange(start, stop), np.arange(stop - start)] = 1
-            block = solve_triangular(self.factor, rhs, lower=True)
-            variances[start:stop] = np.einsum("ij,ij->j", block, block)
-        return dict(zip(self.item_ids, variances[:-2].tolist(), strict=True))
+        """L⁻¹의 열별 제곱합을 구합니다. 대각선 위의 0과 동률 계수 열은 생략합니다."""
+        n = len(self.item_ids)
+        variances = np.empty(n)
+        block_size = 256
+        for start in range(0, n, block_size):
+            width = min(block_size, n - start)
+            rhs = np.eye(len(self.location) - start, width, order="F")
+            block = solve_triangular(
+                self.factor[start:, start:],
+                rhs,
+                lower=True,
+                overwrite_b=True,
+                check_finite=False,
+            )
+            variances[start : start + width] = np.einsum("ij,ij->j", block, block)
+        return dict(zip(self.item_ids, variances.tolist(), strict=True))
 
     def sample(self, ids: list[int], samples: int, rng: np.random.Generator) -> NDArray:
         """Joint draws of the requested skills, shaped (samples, len(ids)).
@@ -235,10 +209,16 @@ class Posterior:
             return rng.standard_normal((samples, len(ids))) * math.sqrt(
                 self.prior_variance
             )
-        noise = rng.standard_normal((len(self.location), samples))
-        joint = self.location[:, None] + solve_triangular(
-            self.factor, noise, lower=True, trans="T"
+        noise = rng.standard_normal((samples, len(self.location))).T
+        joint = solve_triangular(
+            self.factor,
+            noise,
+            lower=True,
+            trans="T",
+            check_finite=False,
+            overwrite_b=True,
         )
+        joint += self.location[:, None]
         if len(observed) == len(ids):
             return joint[[row for _, row in observed]].T
         draws = np.empty((samples, len(ids)))
@@ -281,12 +261,14 @@ def _newton(objective: RankingLikelihood, x: NDArray) -> tuple[NDArray, NDArray]
         factor = _cholesky(objective.precision(x))
         if factor is None:
             break
-        step = cho_solve((factor, True), -gradient)
-        del factor
+        step = cho_solve((factor, True), -gradient, check_finite=False)
         decrement = float(-gradient @ step)
         if not math.isfinite(decrement):
             break
-        if decrement <= 1e-13 * max(1.0, abs(value)):
+        if decrement == 0:
+            return x, factor
+        del factor
+        if decrement <= MAP_TOLERANCE * max(1.0, abs(value)):
             # The last step squares the remaining error, so warm and cold starts
             # land on the same optimum up to rounding.
             x = x + step
@@ -310,13 +292,19 @@ def _newton(objective: RankingLikelihood, x: NDArray) -> tuple[NDArray, NDArray]
 def _objective(
     rankings: Iterable[Ranking], counts: Iterable[int] | None, prior_variance: float
 ) -> RankingLikelihood:
-    groups = [canonical_ranking(r) for r in rankings]
-    weights = list(counts) if counts is not None else [1] * len(groups)
-    if len(weights) != len(groups) or any(type(w) is not int or w < 1 for w in weights):
-        raise ValueError("관측 수는 양의 정수여야 합니다.")
     aggregated = Counter()
-    for ranking, count in zip(groups, weights, strict=True):
+    weighted = (
+        ((r, 1) for r in rankings)
+        if counts is None
+        else zip(rankings, counts, strict=True)
+    )
+    for groups, count in weighted:
+        if type(count) is not int or count < 1:
+            raise ValueError("관측 수는 양의 정수여야 합니다.")
+        ranking = canonical_ranking(groups)
         aggregated[ranking] += count
+        if aggregated[ranking] > MAX_ID:
+            raise ValueError("관측 수가 저장 범위를 넘습니다.")
     return RankingLikelihood(sorted(aggregated.items()), prior_variance)
 
 
@@ -357,13 +345,25 @@ def restore_posterior(
     )
 
 
-def predict_pairs(posterior: Posterior, pairs: list[tuple[int, int]]) -> NDArray:
-    """Adaptive joint-Laplace predictive integration for one or more pairs.
+def _normal_grid(spread: float) -> tuple[NDArray, NDArray]:
+    """표준정규 적분에서 로짓 기울기 차이에 따라 사다리꼴 간격을 정합니다.
 
-    Integrates skill differences and log tie prevalence with their covariance.
-    Gaussian tails beyond ten standard deviations contribute less than 4e-23.
-    Numerical tolerance does not imply empirical probability calibration.
+    허수 방향으로 a만큼 이동해도 로짓 위상 차이가 2π/3 이하이면
+    softmax의 절댓값은 2 이하입니다. 양쪽 경계의 정규 밀도 적분을
+    이용한 무한 사다리꼴 오차 상계는 4 exp(a²/2) / expm1(2πa/h)입니다.
     """
+    budget = -math.log(1e-12)
+    radius = math.sqrt(2 * budget)
+    a = min(radius, 2 * math.pi / (3 * spread)) if spread else radius
+    step = 2 * math.pi * a / (budget + a * a / 2)
+    width = math.ceil(radius / step)
+    points = np.arange(-width, width + 1) * step
+    weights = np.exp(-0.5 * points**2)
+    return points, weights / weights.sum()
+
+
+def predict_pairs(posterior: Posterior, pairs: list[tuple[int, int]]) -> NDArray:
+    """실력 차와 동률 계수를 독립 표준정규 좌표로 바꿔 결합 확률을 적분합니다."""
     if not pairs:
         return np.empty((0, 3))
     if any(a == b for a, b in pairs):
@@ -387,26 +387,23 @@ def predict_pairs(posterior: Posterior, pairs: list[tuple[int, int]]) -> NDArray
         )
     )
 
-    def integrand(points):
-        d = delta + points[:, 0, None] * slope + points[:, 1, None] * difference_sd
-        log_tie = np.broadcast_to(tie + tie_sd * points[:, 0, None], d.shape)
-        density = np.exp(-np.sum(points**2, axis=1) / 2) / (2 * math.pi)
-        return (
-            softmax(np.stack((d / 2, log_tie, -d / 2), axis=-1), axis=-1)
-            * density[:, None, None]
-        )
-
-    integral = cubature(
-        integrand,
-        [-10.0, -10.0],
-        [10.0, 10.0],
-        atol=2e-9,
-        rtol=2e-8,
-        max_subdivisions=2000,
-    )
-    if integral.status != "converged" or not np.isfinite(integral.estimate).all():
+    # 세 로짓은 (d/2, log_tie, -d/2)입니다. 각 축에 필요한 최대 기울기
+    # 차이로 격자를 잡고, 한 번에 한 쌍만 적분해 임시 배열 크기를 제한합니다.
+    max_slope = float(np.max(np.abs(slope)))
+    u, wu = _normal_grid(max(max_slope, tie_sd + max_slope / 2))
+    v, wv = _normal_grid(float(difference_sd.max()))
+    log_tie = tie + tie_sd * u[:, None]
+    result = np.empty((len(pairs), 3))
+    for i in range(len(pairs)):
+        half = (delta[i] + slope[i] * u[:, None] + difference_sd[i] * v) / 2
+        offset = np.maximum(np.abs(half), log_tie)
+        win = np.exp(half - offset)
+        draw = np.exp(log_tie - offset)
+        loss = np.exp(-half - offset)
+        mass = (wu[:, None] * wv) / (win + draw + loss)
+        result[i] = [np.sum(mass * outcome) for outcome in (win, draw, loss)]
+    if not np.isfinite(result).all():
         raise FitConvergenceError("예상 확률을 계산하지 못했습니다.")
-    result = np.maximum(integral.estimate, 0.0)
     return result / result.sum(axis=1, keepdims=True)
 
 
@@ -418,10 +415,7 @@ def expected_information(locations: NDArray, size: int) -> NDArray:
     """Expected full-ballot Fisher information at the supplied MAP locations."""
     _, features = choice_features(size)
     probabilities = softmax(locations @ features.T, axis=1)
-    average = probabilities @ features
-    info = np.einsum("bo,oi,oj->bij", probabilities, features, features) - np.einsum(
-        "bi,bj->bij", average, average
-    )
+    info = _feature_covariance(probabilities, features)
     if size == 3:
         # Only a singleton first choice leaves a second informative stage.
         for first in range(3):

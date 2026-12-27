@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from ranker import database, store
+from ranker.backup import parse_import
 from ranker.database import fetch_events
 from ranker.rating_engine import FitConvergenceError, fit_rankings
 from ranker.schemas import BattleVoteRequest
@@ -242,7 +243,7 @@ async def test_import_rejects_event_without_names(
     backup = json.loads(await s.export_json())
     del backup["history"][0]["names"]
     with pytest.raises(ValidationError):
-        s.parse_import(json.dumps(backup))
+        parse_import(json.dumps(backup))
 
 
 async def test_settings_fit_failure_leaves_the_previous_prior_and_scores(
@@ -298,3 +299,46 @@ async def test_posteriors_beyond_the_cache_budget_are_rebuilt(
     assert not uncached._posterior_cache
     await s.recalculate_ratings()
     assert s.items == approx_items(uncached.items)
+
+
+async def test_balanced_votes_share_rank_before_and_after_refit(store_with_items):
+    from ranker.services import ranked_items
+
+    s = store_with_items
+    await vote(s, choice="1")
+    await vote(s, choice="2")
+    for sort_by in ("total", "criterion:story"):
+        assert [rank for _, _, rank in ranked_items(s, sort_by)] == [1, 1]
+    await s.recalculate_ratings()
+    assert [rank for _, _, rank in ranked_items(s)] == [1, 1]
+
+
+async def test_import_limits_deleted_opponents_before_fit(store_with_items):
+    from ranker.schemas import MAX_ITEMS
+
+    s = store_with_items
+    original = await s.export_json()
+    data = json.loads(original)
+    data["observations"]["story"] = [
+        {"groups": [[1], [iid]], "count": 1} for iid in range(2, MAX_ITEMS + 2)
+    ]
+    data["next_item_id"] = MAX_ITEMS + 2
+    data["exposures"]["story"] = MAX_ITEMS
+    with pytest.raises(ValidationError, match="삭제"):
+        await s.stage_import(json.dumps(data))
+    assert await s.export_json() == original
+
+
+async def test_unseen_opponents_keep_their_utility_in_a_mixed_batch(temp_store):
+    from itertools import combinations
+
+    await temp_store.add_items(list("ABCDEFG"))
+    await vote(temp_store, (1, 2), skip={"story"})
+    await vote(temp_store, (2, 3), choice="draw", skip={"ost"})
+    candidates = list(combinations(range(len(temp_store.items)), 3))
+    batched_scores = candidate_utilities(temp_store, temp_store.items, candidates)
+    separate = [
+        candidate_utilities(temp_store, temp_store.items, [candidate])[0]
+        for candidate in candidates
+    ]
+    np.testing.assert_allclose(batched_scores, separate, atol=1e-14, rtol=0)

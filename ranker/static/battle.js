@@ -5,19 +5,19 @@ var isSubmitting = false;
 var nextArenaLoaded = true;
 var SUBMIT_BTN_LABEL = document.getElementById('submit-btn').innerHTML;
 var SPINNER_HTML = '<span>저장 중…</span>';
-var RING_CIRCUMFERENCE = 87.96;
 var ROLE_NAMES = { Best: '최고', Worst: '최하', Middle: '중간', Tied: '동률' };
 
 function itemIds() { return [item1Id, item2Id, item3Id]; }
 
 function readBattleState() {
   var st = document.getElementById('battle-state');
-  item1Id = Number(st.dataset.item1Id);
-  item2Id = Number(st.dataset.item2Id);
-  item3Id = st.dataset.item3Id ? Number(st.dataset.item3Id) : null;
+  // SQLite의 64비트 ID가 Number로 변환될 때 반올림되지 않도록 문자열로 유지합니다.
+  item1Id = st.dataset.item1Id;
+  item2Id = st.dataset.item2Id;
+  item3Id = st.dataset.item3Id || null;
   roundToken = st.dataset.roundToken;
   redirectTo = st.dataset.redirectTo || '';
-  criteriaKeys = JSON.parse(st.dataset.criteriaKeys || '[]');
+  criteriaKeys = JSON.parse(st.dataset.criteriaKeys);
   battleMode = st.dataset.battleMode;
 }
 readBattleState();
@@ -168,15 +168,7 @@ function quickAllTied() {
 function clearAll() {
   if (isSubmitting) return;
   votes = Object.create(null);
-  if (battleMode === '3way') {
-    criteriaKeys.forEach(updateCardUI);
-  } else {
-    document.querySelectorAll('#criteria-list .vote-btn, #criteria-list [data-skip]').forEach(function (btn) {
-      btn.setAttribute('aria-pressed', 'false');
-      btn.classList.remove('selected-1', 'selected-draw', 'selected-2', 'active-mode');
-    });
-    document.querySelectorAll('#criteria-list .criteria-card').forEach(function (card) { card.classList.remove('voted'); });
-  }
+  criteriaKeys.forEach(battleMode === '3way' ? updateCardUI : clearVoteUI);
   updateProgress();
 }
 
@@ -260,7 +252,7 @@ function updateProgress() {
   var total = criteriaKeys.length;
   var done = criteriaKeys.filter(function (k) { return isComplete(votes[k]); }).length;
   var ring = document.getElementById('progress-ring');
-  if (ring) ring.style.strokeDashoffset = (RING_CIRCUMFERENCE * (1 - (total ? done / total : 0))).toFixed(2);
+  if (ring) ring.style.strokeDashoffset = String(1 - done / total);
   var count = document.getElementById('progress-count');
   if (count) count.textContent = done + '/' + total;
   var label = document.getElementById('progress-label');
@@ -360,7 +352,7 @@ function applyVoteResponse(html) {
 }
 
 /* ================= result modal ================= */
-var modalTimers = [];
+var modalTimer;
 var modalKeyHandler = null;
 var autoSkipRunning = false;
 
@@ -368,9 +360,8 @@ function initResultModal() {
   var modal = document.getElementById('result-modal');
   if (!modal) return;
   var autoSkip = modal.dataset.autoSkip === 'true';
-  var skipSeconds = parseFloat(modal.dataset.skipSeconds || '3') || 3;
+  var skipSeconds = Number(modal.dataset.skipSeconds);
   var prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  var effectiveAutoSkip = autoSkip && !prefersReducedMotion;
   if (autoSkip && prefersReducedMotion) {
     var autoArea = document.getElementById('auto-skip-area');
     var clickArea = document.getElementById('click-skip-area');
@@ -388,13 +379,11 @@ function initResultModal() {
     if (e.target === modal && !autoSkipRunning) dismissModal();
   });
 
-  if (effectiveAutoSkip) {
+  if (autoSkip && !prefersReducedMotion) {
     autoSkipRunning = true;
-    modalTimers.push(setTimeout(function () {
-      var bar = document.getElementById('modal-progress');
-      if (bar) bar.style.width = '100%';
-    }, 300));
-    modalTimers.push(setTimeout(dismissModal, 300 + skipSeconds * 1000));
+    var bar = document.getElementById('modal-progress');
+    if (bar) requestAnimationFrame(function () { bar.style.width = '100%'; });
+    modalTimer = setTimeout(dismissModal, skipSeconds * 1000);
     modal.focus();
   } else {
     autoSkipRunning = false;
@@ -427,15 +416,8 @@ function initResultModal() {
 }
 
 function cancelAutoSkip() {
-  modalTimers.forEach(clearTimeout);
-  modalTimers = [];
+  clearTimeout(modalTimer);
   autoSkipRunning = false;
-  var bar = document.getElementById('modal-progress');
-  if (bar) {
-    var w = getComputedStyle(bar).width;
-    bar.style.transitionDuration = '0ms';
-    bar.style.width = w;
-  }
   var autoArea = document.getElementById('auto-skip-area');
   var clickArea = document.getElementById('click-skip-area');
   if (autoArea) autoArea.classList.add('hidden');
@@ -449,8 +431,7 @@ function dismissModal() {
     document.removeEventListener('keydown', modalKeyHandler);
     modalKeyHandler = null;
   }
-  modalTimers.forEach(clearTimeout);
-  modalTimers = [];
+  clearTimeout(modalTimer);
   autoSkipRunning = false;
   var container = document.getElementById('result-modal-container');
   if (container) container.innerHTML = '';
@@ -478,11 +459,11 @@ var BATTLE_ACTIONS = {
   'skip': function (el) { skipCriterion(el.dataset.key); },
   'vote': function (el) { selectVote(el.dataset.key, el.dataset.choice); },
   'vote-all': function (el) { selectAllAs(el.dataset.choice); },
-  'select-item': function (el) { selectItem(el.dataset.key, Number(el.dataset.id)); },
+  'select-item': function (el) { selectItem(el.dataset.key, el.dataset.id); },
   'tied': function (el) { toggleTied(el.dataset.key); },
   'worst-only': function (el) { toggleWorstOnly(el.dataset.key); },
   'all-tied': function (el) { toggleAllTied(el.dataset.key); },
-  'quick-best': function (el) { quickBest(Number(el.dataset.id)); },
+  'quick-best': function (el) { quickBest(el.dataset.id); },
   'quick-all-tied': function () { quickAllTied(); },
   'clear': function () { clearAll(); },
   'submit': function () { submitAllVotes(); },

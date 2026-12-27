@@ -5,14 +5,16 @@ import re
 import httpx2
 
 from ranker.schemas import MAX_ITEMS
+from tests.helpers import post_form
 
 
 async def _setup_battle(client: httpx2.AsyncClient) -> None:
     """배틀에 필요한 항목과 기준을 설정합니다."""
-    await client.post("/manage/add", data={"name": "Alpha"})
-    await client.post("/manage/add", data={"name": "Beta"})
-    await client.post("/manage/add", data={"name": "Gamma"})
-    await client.post(
+    await post_form(client, "/manage/add", data={"name": "Alpha"})
+    await post_form(client, "/manage/add", data={"name": "Beta"})
+    await post_form(client, "/manage/add", data={"name": "Gamma"})
+    await post_form(
+        client,
         "/manage/criteria",
         data={
             "key": ["story"],
@@ -45,8 +47,11 @@ async def test_item_limit_keeps_the_form_instead_of_reloading(
 ) -> None:
     """app.js는 409를 낡은 화면으로 보고 새로고침하므로, 한도 초과는 409가 아니어야 입력이 남습니다."""
     names = "\n".join(f"항목 {i}" for i in range(MAX_ITEMS + 1))
-    resp = await client.post(
-        "/manage/add-bulk", data={"names": names}, headers={"HX-Request": "true"}
+    resp = await post_form(
+        client,
+        "/manage/add-bulk",
+        data={"names": names},
+        headers={"HX-Request": "true"},
     )
     assert resp.status_code == 422
     assert f"{MAX_ITEMS:,}개" in resp.json()["detail"]
@@ -69,8 +74,8 @@ class TestBattleHTMX:
     ) -> None:
         """3개 비교의 건너뛰기는 문자열 "skip"으로 저장됩니다."""
         await _setup_battle(client)
-        await client.post(
-            "/manage/settings", data={"battle_mode": "3way", "blind_mode": "on"}
+        await post_form(
+            client, "/manage/settings", data={"battle_mode": "3way", "blind_mode": "on"}
         )
         resp = await client.get("/battle")
         state = {
@@ -96,7 +101,8 @@ class TestBattleHTMX:
     ) -> None:
         """auto_skip 활성화 시 결과 모달이 "멈추기" 버튼과 노출된 auto-skip-area를 포함한다."""
         await _setup_battle(client)
-        await client.post(
+        await post_form(
+            client,
             "/manage/settings",
             data={
                 "initial_sigma": "2.0",
@@ -142,7 +148,8 @@ class TestManageHTMX:
         self, client: httpx2.AsyncClient
     ) -> None:
         """POST /manage/add (일반 요청) → 303 redirect"""
-        resp = await client.post(
+        resp = await post_form(
+            client,
             "/manage/add",
             data={"name": "TestItem"},
             follow_redirects=False,
@@ -151,12 +158,13 @@ class TestManageHTMX:
 
     async def test_edit_item_htmx_returns_row(self, client: httpx2.AsyncClient) -> None:
         """POST /manage/edit + HX-Request → 수정된 항목 행 HTML"""
-        await client.post("/manage/add", data={"name": "Original"})
+        await post_form(client, "/manage/add", data={"name": "Original"})
         resp = await client.get("/manage?tab=items")
         id_match = re.search(r'name="item_id" value="(\d+)"', resp.text)
         item_id = id_match.group(1)
 
-        edit_resp = await client.post(
+        edit_resp = await post_form(
+            client,
             "/manage/edit",
             data={"item_id": item_id, "new_name": "Updated"},
             headers={"HX-Request": "true"},
@@ -170,7 +178,8 @@ class TestManageHTMX:
         self, client: httpx2.AsyncClient
     ) -> None:
         """POST /manage/settings + HX-Request → HX-Trigger 헤더"""
-        resp = await client.post(
+        resp = await post_form(
+            client,
             "/manage/settings",
             data={"initial_sigma": "2.0", "battle_mode": "2way"},
             headers={"HX-Request": "true"},
@@ -183,7 +192,8 @@ class TestManageHTMX:
         self, client: httpx2.AsyncClient
     ) -> None:
         """POST /manage/criteria + HX-Request → HX-Trigger 헤더"""
-        resp = await client.post(
+        resp = await post_form(
+            client,
             "/manage/criteria",
             data={
                 "key": ["story"],

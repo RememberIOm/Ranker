@@ -2,13 +2,14 @@
 
 import math
 import random
-from itertools import combinations
+from bisect import bisect_right
+from itertools import batched, combinations
 from typing import Any
 
 import numpy as np
-from scipy.special import roots_legendre
+from scipy.special import owens_t
 
-from ranker.rating_engine import expected_information, predict_pair
+from ranker.rating_engine import MAP_TOLERANCE, expected_information, predict_pair
 from ranker.schemas import vote_ids
 
 # ranker.store가 이 모듈을 import하므로 타입 힌트용 이름은 늦게 불러옵니다.
@@ -37,23 +38,53 @@ def get_match_probabilities(
     )
 
 
-def composite_rating(store: DataStore, item: dict[str, Any]) -> float:
-    total_weight = sum(c["weight"] for c in store.criteria)
-    if total_weight <= 0:
-        return float(store.settings["display_center"])
-    return (
-        sum(
-            display_rating(store, item["mu"][c["key"]]) * c["weight"]
-            for c in store.criteria
-        )
-        / total_weight
-    )
+MIN_EVALUATIONS = 5
+TOP_RANK = 5
+
+
+def under_evaluated(item: dict) -> bool:
+    return any(n < MIN_EVALUATIONS for n in item["criterion_matches"].values())
+
+
+def ranked_items(
+    store: DataStore, sort_by: str = "total"
+) -> list[tuple[dict, float, int]]:
+    """표시 배율과 중심점이 순서와 공동 순위에 영향을 주지 않도록 μ로 정렬합니다."""
+    weights = [(c["key"], c["weight"]) for c in store.criteria]
+    total_weight = sum(weight for _, weight in weights)
+    key = sort_by.removeprefix("criterion:")
+    scored = []
+    for item in store.items:
+        mu = item["mu"]
+        total = sum(mu[k] * w for k, w in weights) / total_weight if weights else 0.0
+        score = total if sort_by == "total" else mu[key]
+        scored.append((item, total, score))
+    scored.sort(key=lambda row: -row[2])
+    ranked = []
+    # 같은 최적점도 Newton 시작점에 따라 마지막 자릿수가 달라집니다.
+    # 그룹 첫 점수와 비교해 작은 차이가 연쇄적으로 합쳐지지 않게 합니다.
+    start = 0
+    while start < len(scored):
+        end = start + 1
+        while end < len(scored) and math.isclose(
+            scored[start][2],
+            scored[end][2],
+            abs_tol=MAP_TOLERANCE,
+            rel_tol=MAP_TOLERANCE,
+        ):
+            end += 1
+        tied = scored[start:end]
+        if len(tied) > 1:
+            tied.sort(key=lambda row: (row[0]["name"], row[0]["id"]))
+        ranked.extend((item, total, start + 1) for item, total, _ in tied)
+        start = end
+    return ranked
 
 
 # A bounded, uniformly sampled search. These limits bound latency, not confidence.
+RECENT_VOTES = 5
 _MATCH_POOL_SIZE = 64
 _MATCH_CANDIDATES = 512
-_LEGENDRE_NODES, _LEGENDRE_WEIGHTS = roots_legendre(12)
 
 
 def candidate_utilities(
@@ -73,51 +104,73 @@ def candidate_utilities(
     if not candidates:
         return np.zeros(0)
     n, size = len(pool), len(candidates[0])
-    indices = np.array([(*candidate, n, n + 1) for candidate in candidates])
-    scores = np.zeros(len(candidates))
+    total_weight = sum(c["weight"] for c in store.criteria)
+    if not total_weight:
+        return np.zeros(len(candidates))
+    ids = [item["id"] for item in pool]
     composite_mean = np.zeros(n)
     composite_covariance = np.zeros((n, n))
-    resolved = np.zeros((len(candidates), n, n))
-    total_weight = sum(c["weight"] for c in store.criteria)
-    if total_weight <= 0:
-        return scores
-    ids = [item["id"] for item in pool]
+    models = []
+    observed = set()
     for criterion in store.criteria:
         key = criterion["key"]
         posterior = store.posterior(key)
+        observed.update(i for i, iid in enumerate(ids) if iid in posterior.index)
         covariance = posterior.covariance(ids)
         means = np.array(
             [posterior.mean(iid) for iid in ids] + posterior.location[-2:].tolist()
         )
-        local = covariance[indices[:, :, None], indices[:, None, :]]
-        cross = covariance[:n, indices].transpose(1, 0, 2)
-        fisher = expected_information(means[indices], size)
-        reduction = np.linalg.solve(np.eye(size + 2) + fisher @ local, fisher)
         weight = criterion["weight"] / total_weight
         composite_mean += weight * means[:n]
         composite_covariance += weight**2 * covariance[:n, :n]
-        resolved += (
-            weight**2
-            * store.response_rate(key)
-            * ((cross @ reduction) @ cross.swapaxes(1, 2))
-        )
+        models.append((means, covariance, weight**2 * store.response_rate(key)))
+
+    # 관측이 전혀 없는 항목은 모든 기준에서 서로 교환 가능합니다.
+    # 같은 후보의 점수는 한 번만 구하고, 원래 후보별 선택 확률은 유지합니다.
+    positions = None
+    if len(observed) < n:
+        representatives = {}
+        unique = []
+        positions = []
+        for candidate in candidates:
+            signature = tuple(i for i in candidate if i in observed)
+            if signature not in representatives:
+                representatives[signature] = len(unique)
+                unique.append(candidate)
+            positions.append(representatives[signature])
+        candidates = unique
+
     a, b = np.triu_indices(n, 1)
-    variance = np.maximum(
-        1e-15,
+    variance = (
         composite_covariance[a, a]
         + composite_covariance[b, b]
-        - 2 * composite_covariance[a, b],
+        - 2 * composite_covariance[a, b]
     )
-    z_squared = (composite_mean[a] - composite_mean[b]) ** 2 / variance
-    reduction = resolved[:, a, a] + resolved[:, b, b] - 2 * resolved[:, a, b]
-    angle = np.arcsin(np.clip(reduction / variance, 0.0, 1.0))
-    # Smooth one-dimensional integral; avoid an array over pairs AND all nodes.
-    integral = np.zeros_like(angle)
-    for node, weight in zip(_LEGENDRE_NODES, _LEGENDRE_WEIGHTS, strict=True):
-        theta = angle * (node + 1) / 2
-        integral += weight * np.exp(-z_squared / (1 + np.sin(theta)))
-    scores = np.mean(angle * integral / (4 * math.pi), axis=1)
-    return scores / (size - 1)
+    z = np.abs(composite_mean[a] - composite_mean[b]) / np.sqrt(variance)
+    # t = tan(π/4 − θ/2)로 치환하면 적분은 Owen의 T 함수 두 값의 차이입니다.
+    baseline = owens_t(z, 1)
+    scores = []
+    # 후보별 n×n 행렬은 한 번에 한 묶음만 만듭니다.
+    for batch in batched(candidates, 32, strict=False):
+        indices = np.array([(*candidate, n, n + 1) for candidate in batch])
+        resolved = np.zeros((len(batch), n, n))
+        for means, covariance, scale in models:
+            local = covariance[indices[:, :, None], indices[:, None, :]]
+            cross = covariance[:n, indices].transpose(1, 0, 2)
+            fisher = expected_information(means[indices], size)
+            reduction = np.linalg.solve(np.eye(size + 2) + fisher @ local, fisher)
+            resolved += (cross @ (scale * reduction)) @ cross.swapaxes(1, 2)
+        diagonal = resolved.diagonal(axis1=1, axis2=2)
+        diff = diagonal[:, a] + diagonal[:, b] - 2 * resolved[:, a, b]
+        # ρ = diff / variance를 대입해 중간 배열을 줄입니다.
+        np.clip(diff, 0, variance, out=diff)
+        upper = variance - diff
+        upper /= variance + diff
+        np.sqrt(upper, out=upper)
+        owens_t(z, upper, out=upper)
+        scores.append((baseline - upper).mean(axis=1) * (2 / (size - 1)))
+    values = np.concatenate(scores)
+    return values if positions is None else values[positions]
 
 
 def _sample_candidates(
@@ -125,16 +178,24 @@ def _sample_candidates(
 ) -> list[tuple[int, ...]]:
     available = pool_size - 1 if focused else pool_size
     pick = size - 1 if focused else size
-    if math.comb(available, pick) <= _MATCH_CANDIDATES:
-        if focused:
-            return [(0, *tail) for tail in combinations(range(1, pool_size), pick)]
-        return list(combinations(range(pool_size), pick))
-    seen: set[tuple[int, ...]] = set()
-    indices = range(1, pool_size) if focused else range(pool_size)
-    while len(seen) < _MATCH_CANDIDATES:
-        tail = tuple(sorted(random.sample(indices, pick)))
-        seen.add((0, *tail) if focused else tail)
-    return list(seen)
+    count = math.comb(available, pick)
+    indices = range(int(focused), pool_size)
+    if count <= _MATCH_CANDIDATES:
+        return [(0, *tail) if focused else tail for tail in combinations(indices, pick)]
+
+    # 조합 번호를 비복원 추출하고, 각 번호를 Σ C(iₖ, k)로 분해합니다.
+    # 이미 뽑힌 후보를 다시 뽑거나 전체 조합을 열거하지 않습니다.
+    columns = [[math.comb(i, k) for i in range(available)] for k in range(pick, 0, -1)]
+    result = []
+    for rank in random.sample(range(count), _MATCH_CANDIDATES):
+        tail = []
+        for column in columns:
+            index = bisect_right(column, rank) - 1
+            rank -= column[index]
+            tail.append(indices[index])
+        tail.reverse()
+        result.append((0, *tail) if focused else tuple(tail))
+    return result
 
 
 def select_match(
@@ -153,28 +214,32 @@ def select_match(
         pool.insert(0, focus)
     options = _sample_candidates(len(pool), size, focused=focus is not None)
     recent = store.recent_votes()
-    if store.active_round:
-        recent.append(store.active_round)
+    if active := store.active_round:
+        recent.append(active)
     recent_pairs = set()
     for payload in recent:
         recent_pairs.update(
             frozenset(pair) for pair in combinations(vote_ids(payload), 2)
         )
-    repeats = [
-        sum(
-            frozenset((pool[i]["id"], pool[j]["id"])) in recent_pairs
-            for i, j in combinations(candidate, 2)
-        )
-        for candidate in options
-    ]
-    least = min(repeats)
-    options = [
-        candidate
-        for candidate, repeated in zip(options, repeats, strict=True)
-        if repeated == least
-    ]
+    if recent_pairs:
+        repeats = [
+            sum(
+                frozenset((pool[i]["id"], pool[j]["id"])) in recent_pairs
+                for i, j in combinations(candidate, 2)
+            )
+            for candidate in options
+        ]
+        least = min(repeats)
+        options = [
+            candidate
+            for candidate, repeated in zip(options, repeats, strict=True)
+            if repeated == least
+        ]
     if len(options) == 1:
         chosen = options[0]
+    elif all(not store.posterior(c["key"]).item_ids for c in store.criteria):
+        # 관측 전에는 모든 후보의 사전분포와 기대 효용이 같습니다.
+        chosen = random.choice(options)
     else:
         scores = candidate_utilities(store, pool, options)
         best = float(scores.max())
@@ -185,38 +250,12 @@ def select_match(
     return tuple(selected)
 
 
-def competition_ranks(scores: list[float]) -> list[int]:
-    """내림차순 정렬된 점수 목록에 공동 순위(1, 1, 3)를 매깁니다."""
-    ranks: list[int] = []
-    previous: float | None = None
-    rank = 0
-    for position, score in enumerate(scores, 1):
-        if previous is None or score != previous:
-            rank = position
-        ranks.append(rank)
-        previous = score
-    return ranks
-
-
-def get_item_ranks(store: DataStore) -> tuple[dict[int, int], int]:
-    scored = sorted(
-        ((composite_rating(store, item), item["id"]) for item in store.items),
-        key=lambda x: x[0],
-        reverse=True,
-    )
-    ranked = competition_ranks([score for score, _ in scored])
-    return (
-        {iid: rank for (_, iid), rank in zip(scored, ranked, strict=True)},
-        len(scored),
-    )
-
-
 # Dense joint sampling is O(n^3); beyond this the page shows point ranks only.
 _RANK_SAMPLE_ITEMS = 1000
 
 
 def rank_uncertainty(
-    store: DataStore, sort_by: str, samples: int = 1000
+    store: DataStore, sort_by: str, ordered_ids: list[int], samples: int = 1000
 ) -> dict[str, Any] | None:
     """90% rank intervals and adjacent-order confidence from the joint Laplace fit.
 
@@ -235,25 +274,19 @@ def rank_uncertainty(
     rng = np.random.default_rng(0)
     total_weight = sum(c["weight"] for c in criteria)
     draws = np.zeros((samples, len(ids)))
-    point_scores = np.zeros(len(ids))
     for criterion in criteria:
         key = criterion["key"]
         weight = criterion["weight"] / total_weight
         posterior = store.posterior(key)
         draws += weight * posterior.sample(ids, samples, rng)
-        point_scores += weight * np.array([item["mu"][key] for item in items])
-    ranks = np.empty((samples, len(ids)), dtype=int)
+    ranks = np.empty((samples, len(ids)), dtype=np.int32)
     np.put_along_axis(
         ranks, np.argsort(-draws, axis=1), np.arange(1, len(ids) + 1), axis=1
     )
     low, high = np.percentile(ranks, [5, 95], axis=0, method="nearest")
     # 실제 랭킹 표에 표시되는 MAP 순서와 동일하게 정렬해 in-sample 편향을 피합니다.
-    order = np.array(
-        sorted(
-            range(len(items)),
-            key=lambda i: (-float(point_scores[i]), items[i]["name"], items[i]["id"]),
-        )
-    )
+    index = {iid: i for i, iid in enumerate(ids)}
+    order = [index[iid] for iid in ordered_ids]
     adjacent = (draws[:, order[:-1]] > draws[:, order[1:]]).mean(axis=0)
     return {
         "intervals": {

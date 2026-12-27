@@ -13,8 +13,8 @@ from ranker.schemas import BattleVoteRequest, ThreeWayBattleVoteRequest
 from ranker.services import (
     display_rating,
     display_uncertainty,
-    get_item_ranks,
     get_match_probabilities,
+    ranked_items,
     select_match,
 )
 from ranker.store import DataStore
@@ -39,41 +39,38 @@ def _battle_context(
 ) -> dict[str, Any]:
     """대결 카드 템플릿 컨텍스트. 1대1은 블라인드가 아니면 예상 확률도 넣습니다."""
     blind = store.settings["blind_mode"]
-    criteria_info = []
-    for c in store.criteria:
-        key = c["key"]
-        info = {
-            **c,
-            "item_ratings": [
-                {
-                    "id": item["id"],
-                    "r": round(display_rating(store, item["mu"][key]), 1),
-                    "sigma": round(
-                        display_uncertainty(store, item["sigma_sq"][key]), 1
-                    ),
-                }
-                for item in items
-            ],
-        }
-        if len(items) == 2 and not blind:
-            info["probs"] = get_match_probabilities(
-                store, key, items[0]["id"], items[1]["id"]
-            )
-        criteria_info.append(info)
-
-    ranks, total = get_item_ranks(store)
     ctx = {
         "cards": _CARDS[len(items)],
-        "criteria_info": criteria_info,
-        "total_items": total,
+        "items": items,
+        "criteria_info": store.criteria,
         "focus_id": focus_id,
         "focus_name": store.get_item(focus_id)["name"] if focus_id else "",
         "round_token": round_token,
         "blind_mode": blind,
     }
-    for index, item in enumerate(items, 1):
-        ctx[f"item{index}"] = item
-        ctx[f"rank{index}"] = ranks[item["id"]]
+    if blind:
+        return ctx
+
+    ctx["ranks"] = {item["id"]: rank for item, _, rank in ranked_items(store)}
+    criteria_info = []
+    for criterion in store.criteria:
+        key = criterion["key"]
+        info = {
+            **criterion,
+            "item_ratings": [
+                {
+                    "r": display_rating(store, item["mu"][key]),
+                    "sigma": display_uncertainty(store, item["sigma_sq"][key]),
+                }
+                for item in items
+            ],
+        }
+        if len(items) == 2:
+            info["probs"] = get_match_probabilities(
+                store, key, items[0]["id"], items[1]["id"]
+            )
+        criteria_info.append(info)
+    ctx["criteria_info"] = criteria_info
     return ctx
 
 
@@ -111,35 +108,30 @@ async def _pick_match(
 
 async def _battle_page(
     request: Request, store: DataStore, focus_id: int | None = None
-) -> HTMLResponse:
+) -> Response:
     """HTMX 요청에는 대결 카드만, 그 밖에는 전체 페이지를 돌려줍니다."""
-    if not store.criteria:
-        return templates.TemplateResponse(
-            request, "battle_empty.html", dict(_EMPTY_NO_CRITERIA)
-        )
     ctx = await _pick_match(store, focus_id)
     if ctx is None:
-        return templates.TemplateResponse(
-            request, "battle_empty.html", dict(_EMPTY_NOT_ENOUGH)
-        )
+        if store.criteria and focus_id is not None and not store.get_item(focus_id):
+            return error_response(
+                request,
+                404,
+                "삭제되었거나 현재 랭킹에 없는 항목입니다.",
+                back_url="/battle",
+            )
+        empty = _EMPTY_NOT_ENOUGH if store.criteria else _EMPTY_NO_CRITERIA
+        return templates.TemplateResponse(request, "battle_empty.html", dict(empty))
     template = ctx["cards"] if is_htmx(request) else "battle.html"
     return templates.TemplateResponse(request, template, ctx)
 
 
 @router.get("", response_class=HTMLResponse)
-async def get_battle(request: Request, store: StoreDep) -> HTMLResponse:
+async def get_battle(request: Request, store: StoreDep) -> Response:
     return await _battle_page(request, store)
 
 
 @router.get("/focus/{item_id}", response_class=HTMLResponse)
 async def focus_battle(item_id: int, request: Request, store: StoreDep) -> Response:
-    if store.criteria and not store.get_item(item_id):
-        return error_response(
-            request,
-            404,
-            "삭제되었거나 현재 랭킹에 없는 항목입니다.",
-            back_url="/battle",
-        )
     return await _battle_page(request, store, item_id)
 
 
@@ -154,12 +146,12 @@ async def _render_next_battle(store: DataStore, redirect_to: str | None) -> str:
     """다음 대결 카드를 렌더링합니다. 실패하면 빈 문자열을 돌려 새로고침하게 합니다."""
     try:
         ctx = await _pick_match(store, focus_id=_parse_focus_id(redirect_to))
+        if ctx is None:
+            return ""
+        return templates.env.get_template(ctx["cards"]).render(**ctx)
     except Exception:
         logger.exception("next_battle_render_failed")
         return ""
-    if ctx is None:
-        return ""
-    return templates.env.get_template(ctx["cards"]).render(**ctx)
 
 
 async def _vote_response(

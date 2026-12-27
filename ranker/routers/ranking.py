@@ -8,13 +8,14 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import HTMLResponse
 
 from ranker.deps import StoreDep
-from ranker.schemas import CRITERION_COLORS
+from ranker.schemas import CRITERION_COLORS, MAX_NAME_LENGTH
 from ranker.services import (
-    competition_ranks,
-    composite_rating,
+    TOP_RANK,
     display_rating,
     display_uncertainty,
     rank_uncertainty,
+    ranked_items,
+    under_evaluated,
 )
 from ranker.store import DataStore
 from ranker.template_env import templates
@@ -22,15 +23,29 @@ from ranker.template_env import templates
 router = APIRouter(prefix="/ranking", tags=["ranking"])
 
 
-def ranking_rows(store: DataStore, sort_by: str) -> list[dict[str, Any]]:
-    """기준 키를 표시용 메타데이터와 분리하고 반올림 전 공동 순위를 계산합니다."""
+def _display_rows(
+    store: DataStore,
+    sort_by: str,
+    ranked: list[tuple[dict, float, int]],
+    query: str,
+    filter_mode: str,
+) -> list[dict[str, Any]]:
+    """전체 순위를 유지하면서 화면에 남는 항목만 표시 점수로 변환합니다."""
     rows = []
-    for item in store.items:
+    criterion_key = sort_by.removeprefix("criterion:")
+    for item, total, rank in ranked:
+        if filter_mode == "top" and rank > TOP_RANK:
+            break
+        if query and query not in item["name"].casefold():
+            continue
+        uncertain = under_evaluated(item)
+        if filter_mode == "uncertain" and not uncertain:
+            continue
+        displayed = display_rating(store, total)
         scores = {
             c["key"]: {
                 "rating": display_rating(store, item["mu"][c["key"]]),
                 "sigma": display_uncertainty(store, item["sigma_sq"][c["key"]]),
-                "matches": item["criterion_matches"].get(c["key"], 0),
             }
             for c in store.criteria
         }
@@ -40,22 +55,14 @@ def ranking_rows(store: DataStore, sort_by: str) -> list[dict[str, Any]]:
                 "name": item["name"],
                 "matches": item["matches_played"],
                 "scores": scores,
-                "total": composite_rating(store, item),
-                "under_evaluated": any(s["matches"] < 5 for s in scores.values()),
+                "total": displayed,
+                "rank": rank,
+                "sort_score": displayed
+                if sort_by == "total"
+                else scores[criterion_key]["rating"],
+                "under_evaluated": uncertain,
             }
         )
-    criterion_key = sort_by.removeprefix("criterion:")
-    for row in rows:
-        row["sort_score"] = (
-            row["total"]
-            if sort_by == "total"
-            else row["scores"][criterion_key]["rating"]
-        )
-    rows.sort(key=lambda row: (-row["sort_score"], row["name"], row["id"]))
-    for row, rank in zip(
-        rows, competition_ranks([row["sort_score"] for row in rows]), strict=True
-    ):
-        row["rank"] = rank
     return rows
 
 
@@ -92,28 +99,28 @@ async def get_ranking(
         sort_by = "total"
     if filter_mode not in {"all", "uncertain", "top"}:
         filter_mode = "all"
-    ranked = ranking_rows(store, sort_by)
-    uncertainty = await asyncio.to_thread(rank_uncertainty, store, sort_by)
-    if uncertainty:
-        for row in ranked:
-            row["rank_interval"] = uncertainty["intervals"][row["id"]]
-    total_items = len(ranked)
-    q = q.strip()[:500]
-    ranked = [r for r in ranked if q.casefold() in r["name"].casefold()]
-    if filter_mode == "uncertain":
-        ranked = [r for r in ranked if r["under_evaluated"]]
-    elif filter_mode == "top":
-        ranked = [r for r in ranked if r["rank"] <= 5]
+    q = q.strip()[:MAX_NAME_LENGTH]
+    order = ranked_items(store, sort_by)
+    ranked = _display_rows(store, sort_by, order, q.casefold(), filter_mode)
+    uncertainty = None
+    if ranked:
+        uncertainty = await asyncio.to_thread(
+            rank_uncertainty, store, sort_by, [item["id"] for item, _, _ in order]
+        )
+        if uncertainty:
+            for row in ranked:
+                row["rank_interval"] = uncertainty["intervals"][row["id"]]
     return templates.TemplateResponse(
         request,
         "ranking.html",
         {
             "items": ranked,
+            "snapshot": store.snapshot,
             "criteria": store.criteria,
             "sort_by": sort_by,
             "q": q,
             "filter": filter_mode,
-            "total_items": total_items,
+            "total_items": len(order),
             "adjacent_confidence": uncertainty and uncertainty["adjacent_confidence"],
             "chart_data": {
                 **histogram([r["sort_score"] for r in ranked]),

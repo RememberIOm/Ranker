@@ -67,7 +67,7 @@ async def create_board(
     목록이 없으면 새 복구 코드를 만들고, 첫 랭킹과 같은 트랜잭션에서 저장합니다.
     """
     code = await get_library(request) or secrets.token_urlsafe(32)
-    clean_name = name.strip()[:100] or "새 랭킹"
+    clean_name = name.strip() or "새 랭킹"
     if imported is None:
         store = await create_store(uuid.uuid4().hex, library_id(code), clean_name)
     else:

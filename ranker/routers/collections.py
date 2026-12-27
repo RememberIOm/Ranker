@@ -17,6 +17,7 @@ from ranker.boards import (
 from ranker.cookies import delete_session_cookie, set_session_cookie
 from ranker.database import transaction
 from ranker.deps import get_active_session_id
+from ranker.schemas import MAX_BOARD_NAME_LENGTH
 from ranker.store import delete_board_session
 from ranker.template_env import templates
 
@@ -50,7 +51,8 @@ async def list_collections(request: Request) -> HTMLResponse:
 
 @router.post("/create")
 async def create_collection(
-    request: Request, name: Annotated[str, Form(max_length=100)] = "새 랭킹"
+    request: Request,
+    name: Annotated[str, Form(max_length=MAX_BOARD_NAME_LENGTH)] = "새 랭킹",
 ) -> RedirectResponse:
     response = RedirectResponse("/manage", status_code=303)
     await create_board(request, response, name)
@@ -73,7 +75,7 @@ async def switch_collection(
 async def rename_collection(
     request: Request,
     session_id: Annotated[str, Form()],
-    name: Annotated[str, Form(min_length=1, max_length=100)],
+    name: Annotated[str, Form(min_length=1, max_length=MAX_BOARD_NAME_LENGTH)],
 ) -> RedirectResponse:
     code = get_library_code(request)
     if not code:

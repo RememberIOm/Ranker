@@ -4,7 +4,7 @@
   <input type="hidden" name="key" value="{{ c.key }}">
   <label class="block flex-1">
     <span class="field-label">이름</span>
-    <input type="text" name="label" value="{{ c.label }}" maxlength="200" required placeholder="평가 기준 이름" class="field-input">
+    <input type="text" name="label" value="{{ c.label }}" maxlength="{{ MAX_LABEL_LENGTH }}" required placeholder="평가 기준 이름" class="field-input">
   </label>
   <div>
     <span class="field-label">색상</span>

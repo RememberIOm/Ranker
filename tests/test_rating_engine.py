@@ -8,9 +8,9 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp, roots_hermitenorm, softmax
 
+from ranker.ballots import canonical_ranking
 from ranker.rating_engine import (
     RankingLikelihood,
-    canonical_ranking,
     choice_features,
     expected_information,
     fit_rankings,
@@ -161,7 +161,7 @@ def test_full_ballot_fisher_matches_all_thirteen_score_outer_products():
 
 
 @pytest.mark.parametrize("sigma", [0.1, 2.0, 10.0])
-def test_adaptive_prediction_against_independent_high_order_gaussian_quadrature(sigma):
+def test_prediction_against_independent_high_order_gaussian_quadrature(sigma):
     z, w = roots_hermitenorm(1024 if sigma == 10 else 128)
     w /= np.sqrt(2 * np.pi)
     d = np.broadcast_to(np.sqrt(2) * sigma * z[:, None], (len(z), len(z)))
@@ -190,3 +190,29 @@ def test_fit_converges_when_counts_scale_the_objective(seed):
     step = np.linalg.solve(objective.precision(fit.location), gradient)
     # The Newton decrement estimates the remaining objective gap.
     assert gradient @ step <= 1e-12 * value
+
+
+def test_joint_prediction_with_correlated_skills_and_tie_prevalence():
+    """혼합 대결로 적합한 비대칭 분포를 독립적인 Gauss–Hermite 적분과 비교합니다."""
+    from ranker.rating_engine import predict_pairs
+
+    fit = fit_rankings(
+        [((1,), (2,)), ((2, 3), (1,)), ((3,), (1, 2)), ((1, 3),)],
+        counts=[12, 3, 5, 1],
+    )
+    ids = [1, 2, 3, 4]
+    cov = fit.covariance(ids)
+    nodes, weights = roots_hermitenorm(128)
+    points = np.stack(np.meshgrid(nodes, nodes), axis=-1)
+    pairs = [(1, 2), (2, 1), (3, 4), (4, 1)]
+    expected = []
+    for a, b in pairs:
+        projection = np.zeros((2, len(ids) + 2))
+        projection[0, a - 1] = 1
+        projection[0, b - 1] = -1
+        projection[1, -2] = 1
+        factor = np.linalg.cholesky(projection @ cov @ projection.T)
+        d, tie = (points @ factor.T + [fit.mean(a) - fit.mean(b), fit.location[-2]]).T
+        probs = softmax(np.stack((d / 2, tie, -d / 2), axis=-1), axis=-1)
+        expected.append(np.einsum("i,j,ijc->c", weights, weights, probs) / (2 * np.pi))
+    np.testing.assert_allclose(predict_pairs(fit, pairs), expected, atol=2e-10, rtol=0)

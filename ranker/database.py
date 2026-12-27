@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -11,7 +12,14 @@ from typing import Any
 
 import aiosqlite
 
-from ranker.schemas import MAX_BACKUP_BYTES, MAX_HISTORY_EVENTS, vote_ids
+from ranker.backup import InvalidSessionDataError, dumps, export_payload
+from ranker.schemas import (
+    MAX_BACKUP_BYTES,
+    MAX_HISTORY_EVENTS,
+    MAX_ID,
+    SessionDataModel,
+    vote_ids,
+)
 
 DB_PATH: Path = Path(os.getenv("DATABASE_PATH", "./data/ranker.db"))
 
@@ -103,6 +111,8 @@ CREATE TABLE IF NOT EXISTS vote_events (
     event TEXT NOT NULL,
     PRIMARY KEY (session_id, id)
 );
+CREATE INDEX IF NOT EXISTS idx_active_votes ON vote_events(session_id, id)
+    WHERE undone = 0 AND archived = 0;
 CREATE TABLE IF NOT EXISTS ranking_models (
     session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
     state TEXT NOT NULL
@@ -192,7 +202,7 @@ def encode_event(event: dict[str, Any]) -> tuple:
         event["mode"],
         int(event["undone"]),
         int(event["archived"]),
-        json.dumps(body, ensure_ascii=False, allow_nan=False, sort_keys=True),
+        dumps(body),
     )
 
 
@@ -219,11 +229,6 @@ class EventChanges:
     archive_all: bool = False
     replace: list[dict[str, Any]] | None = None
 
-    def __bool__(self) -> bool:
-        return bool(
-            self.insert or self.undo or self.archive_all or self.replace is not None
-        )
-
 
 async def _apply_event_changes(
     db: aiosqlite.Connection, session_id: str, changes: EventChanges
@@ -234,17 +239,24 @@ async def _apply_event_changes(
     delta_bytes = 0
     if changes.replace is not None:
         replaced = True
-        encoded = [(session_id, *encode_event(event)) for event in changes.replace]
+
+        def encoded_events():
+            nonlocal delta_bytes
+            for event in changes.replace:
+                columns = encode_event(event)
+                delta_bytes += len(columns[-1].encode())
+                yield (session_id, *columns)
+
         await db.execute("DELETE FROM vote_events WHERE session_id = ?", (session_id,))
         await db.executemany(
             f"INSERT INTO vote_events (session_id, {_EVENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            encoded,
+            encoded_events(),
         )
-        delta_count = len(encoded)
-        delta_bytes = sum(len(row[-1].encode()) for row in encoded)
+        delta_count = len(changes.replace)
     if changes.archive_all:
         await db.execute(
-            "UPDATE vote_events SET archived = 1 WHERE session_id = ?", (session_id,)
+            "UPDATE vote_events SET archived = 1 WHERE session_id = ? AND archived = 0",
+            (session_id,),
         )
     if changes.undo is not None:
         await db.execute(
@@ -257,6 +269,10 @@ async def _apply_event_changes(
             (session_id,),
         ) as cursor:
             (event_id,) = await cursor.fetchone()
+        if event_id > MAX_ID:
+            raise BackupLimitError(
+                "투표 번호 한도에 도달했습니다. 백업을 받은 뒤 내역을 비우세요."
+            )
         _, *columns = encode_event({**changes.insert, "id": event_id})
         await db.execute(
             f"INSERT INTO vote_events (session_id, {_EVENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -276,9 +292,7 @@ async def _resolve_event_stats(
     delta_count: int,
     delta_bytes: int,
 ) -> tuple[int, int]:
-    if replaced:
-        return delta_count, delta_bytes
-    if previous_revision is None:
+    if replaced or previous_revision is None:
         return delta_count, delta_bytes
     cached = _event_stats.get(session_id)
     if cached is not None and cached[0] == previous_revision:
@@ -292,17 +306,211 @@ async def _resolve_event_stats(
     return int(count), int(event_bytes)
 
 
-def _check_backup_size(count: int, event_bytes: int, core_bytes: int) -> None:
-    """Keep every saved state importable: the backup limits bound the export."""
-    # Each exported event adds id, time and status fields to the stored ballot.
-    if (
-        count > MAX_HISTORY_EVENTS
-        or core_bytes + event_bytes + 120 * count > MAX_BACKUP_BYTES
-    ):
-        raise BackupLimitError(
-            "저장 한도(64MB 또는 투표 내역 10만 건)가 찼습니다. "
-            "백업을 받은 뒤 내역을 비우세요."
+# 투표 본문에 추가되는 필드와 구분자의 최대 크기입니다. float의 가장 긴
+# JSON 표현은 부호, 유효 숫자 17자리, 소수점과 지수를 포함해 24바이트입니다.
+_EVENT_OVERHEAD_BOUND = len(
+    dumps(
+        dict(
+            id=MAX_ID,
+            mode="3way",
+            created_at=-sys.float_info.max,
+            undone=False,
+            archived=False,
         )
+    )
+)
+
+
+async def _check_backup_size(
+    db: aiosqlite.Connection,
+    session_id: str,
+    count: int,
+    event_bytes: int,
+    core_bytes: int,
+) -> None:
+    """일반 저장은 누적 통계만 보고, 한도 근처에서만 실제 내보낼 크기를 잽니다."""
+    if count <= MAX_HISTORY_EVENTS and core_bytes <= MAX_BACKUP_BYTES:
+        if core_bytes + event_bytes + _EVENT_OVERHEAD_BOUND * count <= MAX_BACKUP_BYTES:
+            return
+        size = core_bytes + max(0, count - 1)
+        async with db.execute(
+            f"SELECT {_EVENT_COLUMNS} FROM vote_events WHERE session_id = ?",
+            (session_id,),
+        ) as cursor:
+            async for row in cursor:
+                size += len(dumps(decode_event(row)).encode())
+                if size > MAX_BACKUP_BYTES:
+                    break
+            else:
+                return
+    raise BackupLimitError(
+        f"저장 한도({MAX_BACKUP_BYTES / 2**20:g}MiB 또는 투표 내역 {MAX_HISTORY_EVENTS:,}건)가 찼습니다. "
+        "백업을 받은 뒤 내역을 비우세요."
+    )
+
+
+async def read_active_round(db, session_id: str) -> dict | None:
+    rows = await db.execute_fetchall(
+        "SELECT token, item1_id, item2_id, item3_id, issued_at "
+        "FROM active_rounds WHERE session_id = ?",
+        (session_id,),
+    )
+    return dict(rows[0]) if rows else None
+
+
+async def read_session(session_id: str) -> tuple[int, float, dict] | None:
+    """같은 트랜잭션에서 행만 가져오고, 잠금을 푼 뒤 스냅샷을 조립합니다."""
+    sid = (session_id,)
+    async with transaction(write=False) as db:
+        rows = await db.execute_fetchall(
+            "SELECT s.settings, s.created_at, s.revision, s.next_item_id, m.state "
+            "FROM sessions s LEFT JOIN ranking_models m ON s.id = m.session_id WHERE s.id = ?",
+            sid,
+        )
+        if not rows:
+            return None
+        row = rows[0]
+        active = await read_active_round(db, session_id)
+        criteria = await db.execute_fetchall(
+            "SELECT key, label, color, weight, battles, draws FROM criteria "
+            "WHERE session_id = ? ORDER BY sort_order",
+            sid,
+        )
+        items = await db.execute_fetchall(
+            "SELECT id, name, matches_played FROM items WHERE session_id = ? ORDER BY id",
+            sid,
+        )
+        ratings = await db.execute_fetchall(
+            "SELECT item_id, criterion_key, mu, sigma_sq, criterion_matches "
+            "FROM item_ratings WHERE session_id = ?",
+            sid,
+        )
+    try:
+        model = json.loads(row["state"])
+        if set(model) != {"observations", "exposures", "posteriors"} or not all(
+            isinstance(mapping, dict) for mapping in model.values()
+        ):
+            raise ValueError
+        for key, obs_rows in model["observations"].items():
+            if obs_rows and not model["posteriors"].get(key):
+                raise ValueError
+            for obs in obs_rows:
+                obs["groups"] = tuple(map(tuple, obs["groups"]))
+        settings = json.loads(row["settings"])
+    except (TypeError, ValueError, KeyError, AttributeError) as exc:
+        raise InvalidSessionDataError(
+            "저장된 랭킹을 읽을 수 없습니다. 백업 파일을 불러와 복구하세요."
+        ) from exc
+    by_id = {
+        iid: dict(
+            id=iid,
+            name=name,
+            matches_played=count,
+            mu={},
+            sigma_sq={},
+            criterion_matches={},
+        )
+        for iid, name, count in items
+    }
+    for iid, key, mu, sigma_sq, matches in ratings:
+        item = by_id[iid]
+        item["mu"][key] = mu
+        item["sigma_sq"][key] = sigma_sq
+        item["criterion_matches"][key] = matches
+    return (
+        row["revision"],
+        row["created_at"],
+        {
+            **model,
+            "settings": settings,
+            "next_item_id": row["next_item_id"],
+            "active_round": active,
+            "criteria": [dict(c) for c in criteria],
+            "items": list(by_id.values()),
+        },
+    )
+
+
+# 키 열과 값 열의 순서는 아래 session_rows의 튜플과 같습니다.
+_TABLES = {
+    "criteria": (
+        ("key",),
+        ("label", "color", "weight", "battles", "draws", "sort_order"),
+    ),
+    "items": (("id",), ("name", "matches_played")),
+    "item_ratings": (
+        ("item_id", "criterion_key"),
+        ("mu", "sigma_sq", "criterion_matches"),
+    ),
+}
+type SessionRows = dict[str, dict[tuple, tuple]]
+
+
+def session_rows(data: dict) -> SessionRows:
+    """revision에 대응하는 불변 값만 보관해 저장 시 전체 테이블 재조회를 피합니다."""
+    return {
+        "criteria": {
+            (c["key"],): (
+                c["label"],
+                c["color"],
+                c["weight"],
+                c["battles"],
+                c["draws"],
+                i,
+            )
+            for i, c in enumerate(data["criteria"])
+        },
+        "items": {
+            (item["id"],): (item["name"], item["matches_played"])
+            for item in data["items"]
+        },
+        "item_ratings": {
+            (item["id"], key): (
+                mu,
+                item["sigma_sq"][key],
+                item["criterion_matches"][key],
+            )
+            for item in data["items"]
+            for key, mu in item["mu"].items()
+        },
+    }
+
+
+def _prepare_save(session_id: str, data: dict, previous: SessionRows):
+    """검증과 직렬화, 변경 행 계산은 쓰기 트랜잭션 전에 끝냅니다."""
+    data = SessionDataModel.model_validate(data).model_dump(mode="python")
+    model = dumps(
+        {key: data[key] for key in ("observations", "exposures", "posteriors")}
+    )
+    core_bytes = len(dumps(export_payload(data, [])).encode())
+    current = session_rows(data)
+    statements = []
+    for table, (keys, fields) in _TABLES.items():
+        old = previous.get(table, {})
+        rows = current[table]
+        removed = [(session_id, *key) for key in old if key not in rows]
+        if removed:
+            predicate = " AND ".join(f"{key} = ?" for key in keys)
+            statements.append(
+                (f"DELETE FROM {table} WHERE session_id = ? AND {predicate}", removed)
+            )
+        changed = [
+            (session_id, *key, *values)
+            for key, values in rows.items()
+            if old.get(key) != values
+        ]
+        if changed:
+            names = ("session_id", *keys, *fields)
+            conflict = ", ".join(("session_id", *keys))
+            updates = ", ".join(f"{c}=excluded.{c}" for c in fields)
+            statements.append(
+                (
+                    f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)}) "
+                    f"ON CONFLICT({conflict}) DO UPDATE SET {updates}",
+                    changed,
+                )
+            )
+    return data, model, core_bytes, current, statements
 
 
 async def save_session_data(
@@ -312,37 +520,37 @@ async def save_session_data(
     created_at: float,
     expected_revision: int | None,
     events: EventChanges,
-    core_bytes: int,
+    previous: SessionRows,
     board: tuple[str, str] | None = None,
-) -> int:
-    """변경 행만 갱신하고 데이터와 투표 이력 변경을 함께 확정합니다.
-
-    새 랭킹은 board(목록 ID, 이름)로 같은 트랜잭션에서 목록에 넣어,
-    목록에 없는 랭킹이 생기지 않게 합니다.
-    """
+) -> tuple[int, dict, SessionRows]:
+    """버전이 일치할 때만 랭킹, 목록과 내역을 함께 확정합니다."""
+    data, model, core_bytes, current, statements = await asyncio.to_thread(
+        _prepare_save, session_id, data, previous
+    )
+    new_revision = (expected_revision or 0) + 1
+    settings = dumps(data["settings"])
     async with transaction() as db:
-        async with db.execute(
-            "SELECT revision FROM sessions WHERE id = ?", (session_id,)
-        ) as cursor:
-            existing = await cursor.fetchone()
-        revision = existing["revision"] if existing else None
-        if revision != expected_revision:
+        if expected_revision is None:
+            cursor = await db.execute(
+                "INSERT INTO sessions (id, settings, created_at, revision, next_item_id) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+                (session_id, settings, created_at, new_revision, data["next_item_id"]),
+            )
+        else:
+            cursor = await db.execute(
+                "UPDATE sessions SET settings=?, revision=?, next_item_id=? WHERE id=? AND revision=?",
+                (
+                    settings,
+                    new_revision,
+                    data["next_item_id"],
+                    session_id,
+                    expected_revision,
+                ),
+            )
+        if cursor.rowcount != 1:
             raise StaleSessionError(
                 "다른 탭이나 기기에서 랭킹이 바뀌었거나 삭제되었습니다. 새로고침하세요."
             )
-        new_revision = (revision or 0) + 1
-        await db.execute(
-            "INSERT INTO sessions (id, settings, created_at, revision, next_item_id) "
-            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET settings=excluded.settings, "
-            "revision=excluded.revision, next_item_id=excluded.next_item_id",
-            (
-                session_id,
-                json.dumps(data["settings"], ensure_ascii=False),
-                created_at,
-                new_revision,
-                data["next_item_id"],
-            ),
-        )
         if board is not None:
             library, name = board
             await db.execute(
@@ -354,85 +562,15 @@ async def save_session_data(
                 "INSERT INTO boards(session_id, library_id, name) VALUES (?, ?, ?)",
                 (session_id, library, name),
             )
-        tables = {
-            "criteria": (
-                ["key", "label", "color", "weight", "battles", "draws", "sort_order"],
-                [
-                    (
-                        c["key"],
-                        c["label"],
-                        c["color"],
-                        c["weight"],
-                        c["battles"],
-                        c["draws"],
-                        i,
-                    )
-                    for i, c in enumerate(data["criteria"])
-                ],
-                1,
-            ),
-            "items": (
-                ["id", "name", "matches_played"],
-                [
-                    (item["id"], item["name"], item["matches_played"])
-                    for item in data["items"]
-                ],
-                1,
-            ),
-            "item_ratings": (
-                ["item_id", "criterion_key", "mu", "sigma_sq", "criterion_matches"],
-                [
-                    (
-                        item["id"],
-                        key,
-                        value,
-                        item["sigma_sq"][key],
-                        item["criterion_matches"][key],
-                    )
-                    for item in data["items"]
-                    for key, value in item["mu"].items()
-                ],
-                2,
-            ),
-        }
-        for table, (columns, rows, key_count) in tables.items():
-            async with db.execute(
-                f"SELECT {', '.join(columns)} FROM {table} WHERE session_id = ?",
-                (session_id,),
-            ) as cursor:
-                previous = {
-                    tuple(row[:key_count]): tuple(row)
-                    for row in await cursor.fetchall()
-                }
-            current = {tuple(row[:key_count]): tuple(row) for row in rows}
-            removed = previous.keys() - current.keys()
-            if removed:
-                predicate = " AND ".join(f"{key} = ?" for key in columns[:key_count])
-                await db.executemany(
-                    f"DELETE FROM {table} WHERE session_id = ? AND {predicate}",
-                    [(session_id, *key) for key in removed],
-                )
-            changed = [
-                (session_id, *row)
-                for key, row in current.items()
-                if previous.get(key) != row
-            ]
-            if changed:
-                names = ["session_id", *columns]
-                conflict = ", ".join(["session_id", *columns[:key_count]])
-                updates = ", ".join(f"{c}=excluded.{c}" for c in columns[key_count:])
-                await db.executemany(
-                    f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)}) ON CONFLICT({conflict}) DO UPDATE SET {updates}",
-                    changed,
-                )
+        for sql, params in statements:
+            await db.executemany(sql, params)
         await _write_active_round(db, session_id, data.get("active_round"))
         replaced, delta_count, delta_bytes = await _apply_event_changes(
             db, session_id, events
         )
-        model = {key: data[key] for key in ("observations", "exposures", "posteriors")}
         await db.execute(
             "INSERT INTO ranking_models (session_id, state) VALUES (?, ?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state WHERE state != excluded.state",
-            (session_id, json.dumps(model, ensure_ascii=False, allow_nan=False)),
+            (session_id, model),
         )
         # Any saved change makes a staged import preview out of date.
         await db.execute(
@@ -441,14 +579,14 @@ async def save_session_data(
         count, event_bytes = await _resolve_event_stats(
             db,
             session_id,
-            revision,
+            expected_revision,
             replaced=replaced,
             delta_count=delta_count,
             delta_bytes=delta_bytes,
         )
-        _check_backup_size(count, event_bytes, core_bytes)
+        await _check_backup_size(db, session_id, count, event_bytes, core_bytes)
     _remember_event_stats(session_id, new_revision, count, event_bytes)
-    return new_revision
+    return new_revision, data, current
 
 
 async def _write_active_round(
@@ -525,7 +663,7 @@ async def stage_pending_import(
         )
 
 
-async def fetch_recent_votes(session_id: str, limit: int = 5) -> list[dict[str, Any]]:
+async def fetch_recent_votes(session_id: str, limit: int) -> list[dict[str, Any]]:
     """취소되지 않은 최근 투표의 대결 구성만 매칭용으로 읽습니다."""
     async with (
         transaction(write=False) as db,
@@ -538,25 +676,55 @@ async def fetch_recent_votes(session_id: str, limit: int = 5) -> list[dict[str, 
         return [json.loads(r["event"])["payload"] for r in await cursor.fetchall()]
 
 
-async def fetch_events(
-    session_id: str,
-    *,
-    limit: int | None = None,
-    offset: int = 0,
-    newest_first: bool = False,
-    active_only: bool = False,
-) -> list[dict[str, Any]]:
-    where = "session_id = ?" + (
-        " AND undone = 0 AND archived = 0" if active_only else ""
-    )
-    order = "DESC" if newest_first else "ASC"
-    sql = f"SELECT {_EVENT_COLUMNS} FROM vote_events WHERE {where} ORDER BY id {order}"
-    params: tuple = (session_id,)
-    if limit is not None:
-        sql += " LIMIT ? OFFSET ?"
-        params += (limit, offset)
-    async with transaction(write=False) as db, db.execute(sql, params) as cursor:
-        return [decode_event(row) for row in await cursor.fetchall()]
+async def fetch_events(session_id: str) -> list[dict[str, Any]]:
+    async with (
+        transaction(write=False) as db,
+        db.execute(
+            f"SELECT {_EVENT_COLUMNS} FROM vote_events WHERE session_id = ? ORDER BY id",
+            (session_id,),
+        ) as cursor,
+    ):
+        rows = await cursor.fetchall()
+    return await asyncio.to_thread(lambda: [decode_event(row) for row in rows])
+
+
+_ACTIVE_EVENT = "session_id = ? AND undone = 0 AND archived = 0"
+
+
+async def last_active_event(session_id: str) -> dict[str, Any] | None:
+    async with (
+        transaction(write=False) as db,
+        db.execute(
+            f"SELECT {_EVENT_COLUMNS} FROM vote_events WHERE {_ACTIVE_EVENT} ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        ) as cursor,
+    ):
+        row = await cursor.fetchone()
+    return decode_event(row) if row is not None else None
+
+
+async def history_page(session_id: str, page: int, size: int = 50) -> dict[str, Any]:
+    """같은 스냅샷에서 취소에 쓸 revision과 투표 내역만 읽습니다."""
+    async with transaction(write=False) as db:
+        async with db.execute(
+            "SELECT revision, (SELECT COUNT(*) FROM vote_events WHERE session_id = ?) AS total, "
+            f"(SELECT MAX(id) FROM vote_events WHERE {_ACTIVE_EVENT}) AS last_event_id "
+            "FROM sessions WHERE id = ?",
+            (session_id, session_id, session_id),
+        ) as cursor:
+            summary = await cursor.fetchone()
+        if summary is None:
+            raise StaleSessionError(
+                "삭제된 랭킹입니다. 내 랭킹에서 다른 랭킹을 여세요."
+            )
+        pages = max(1, -(-summary["total"] // size))
+        page = min(max(1, page), pages)
+        async with db.execute(
+            f"SELECT {_EVENT_COLUMNS} FROM vote_events WHERE session_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (session_id, size, (page - 1) * size),
+        ) as cursor:
+            events = [decode_event(row) for row in await cursor.fetchall()]
+    return {**summary, "events": events, "page": page, "pages": pages}
 
 
 async def count_events(session_id: str) -> int:

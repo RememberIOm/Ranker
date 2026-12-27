@@ -123,11 +123,9 @@ window.addEventListener('pageshow', function () {
 });
 
 /* ============ fetch with timeout ============ */
-async function fetchWithTimeout(url, options, timeoutMs) {
-  options = options || {};
-  timeoutMs = timeoutMs || 15000;
+async function fetchWithTimeout(url, options) {
   var controller = new AbortController();
-  var timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+  var timer = setTimeout(function () { controller.abort(); }, htmx.config.timeout);
   try {
     return await fetch(url, Object.assign({}, options, { signal: controller.signal }));
   } catch (err) {

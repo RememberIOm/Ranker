@@ -4,10 +4,9 @@ import pytest
 
 from ranker import store
 from ranker.services import (
-    composite_rating,
     display_rating,
-    get_item_ranks,
     rank_uncertainty,
+    ranked_items,
 )
 
 
@@ -29,18 +28,19 @@ class TestCompositeRating:
         expected = (
             display_rating(temp_store, 1.0) * 2 + display_rating(temp_store, 0.0) * 1
         ) / 3
-        assert composite_rating(temp_store, item) == pytest.approx(expected)
+        assert display_rating(
+            temp_store, ranked_items(temp_store)[0][1]
+        ) == pytest.approx(expected)
 
     async def test_empty_criteria_returns_display_center(
         self, temp_store: store.DataStore
     ) -> None:
         """기준을 모두 지운 랭킹도 0점이 아니라 중심점을 보여줍니다."""
         await temp_store.add_items(["Alpha"])
-        item = temp_store.items[0]
-        temp_store._data["criteria"] = []
-        assert composite_rating(temp_store, item) == pytest.approx(
-            temp_store.settings["display_center"]
-        )
+        await temp_store.set_criteria([])
+        assert display_rating(
+            temp_store, ranked_items(temp_store)[0][1]
+        ) == pytest.approx(temp_store.settings["display_center"])
 
 
 class TestGetItemRank:
@@ -51,9 +51,7 @@ class TestGetItemRank:
             await temp_store.add_items([name])
         for key in temp_store.items[2]["mu"]:
             temp_store.items[2]["mu"][key] = -1.0
-        ranks, total = get_item_ranks(temp_store)
-        assert list(ranks.values()) == [1, 1, 3]
-        assert total == 3
+        assert [rank for _, _, rank in ranked_items(temp_store)] == [1, 1, 3]
 
 
 class TestRankUncertainty:
@@ -73,7 +71,12 @@ class TestRankUncertainty:
         # 인접 순위 신뢰도는 표시 순서(Beta -> Alpha) 기준으로 계산해야 합니다.
         draws = temp_store.posterior("a").sample([1, 2], 5, np.random.default_rng(0))
         assert draws[:, 0].mean() > draws[:, 1].mean()
-        result = rank_uncertainty(temp_store, "total", samples=5)
+        result = rank_uncertainty(
+            temp_store,
+            "total",
+            [item["id"] for item, _, _ in ranked_items(temp_store)],
+            samples=5,
+        )
         assert result is not None
         assert result["adjacent_confidence"] == pytest.approx(
             float((draws[:, 1] > draws[:, 0]).mean())

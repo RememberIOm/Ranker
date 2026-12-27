@@ -1,0 +1,1 @@
+<input type="hidden" name="snapshot" value="{{ snapshot }}"{% if field_id is defined %} id="snapshot-{{ field_id }}"{% endif %}{% if swap | default(false) %} hx-swap-oob="outerHTML"{% endif %}>

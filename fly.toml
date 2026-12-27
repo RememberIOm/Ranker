@@ -7,6 +7,7 @@ primary_region = 'nrt'
 
 [env]
   COOKIE_SECURE = "true"
+  OPENBLAS_NUM_THREADS = "1"
 
 [http_service]
   internal_port = 8080

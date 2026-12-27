@@ -8,7 +8,8 @@
   </header>
   {% if last_event_id %}
   <form action="/history/undo" method="post" data-confirm-message="마지막 투표를 취소할까요? 남은 투표로 점수를 다시 계산합니다." class="mb-5">
-    <input type="hidden" name="revision" value="{{ revision }}"><button type="submit" class="btn-secondary">마지막 투표 취소</button>
+    {% include "partials/snapshot.html" %}
+    <button type="submit" class="btn-secondary">마지막 투표 취소</button>
   </form>
   {% endif %}
   <ol class="flex flex-col gap-3">
@@ -30,14 +31,18 @@
   <details class="card mt-6 p-5">
     <summary class="cursor-pointer font-semibold">현재 설정으로 다시 계산</summary>
     <p class="my-4 text-sm leading-relaxed text-zinc-500">지금까지의 모든 투표로 점수를 처음부터 다시 계산합니다. 내역을 비운 뒤에도 누적 투표 수가 남아 있어 다시 계산할 수 있습니다. 삭제한 기준은 제외됩니다.</p>
-    <form action="/history/recalculate" method="post" data-confirm-message="현재 설정으로 다시 계산할까요? 점수가 바뀔 수 있습니다."><button type="submit" class="btn-secondary">다시 계산</button></form>
+    <form action="/history/recalculate" method="post" data-confirm-message="현재 설정으로 다시 계산할까요? 점수가 바뀔 수 있습니다.">
+      {% include "partials/snapshot.html" %}
+      <button type="submit" class="btn-secondary">다시 계산</button></form>
   </details>
   {% if total %}
   <details class="card mt-5 p-5">
     <summary class="cursor-pointer font-semibold">내역 비우기</summary>
     <p class="my-4 text-sm text-zinc-500">점수와 누적 투표 수는 남기고 상세 내역만 비웁니다. 비운 뒤에는 이전 투표를 취소할 수 없습니다.</p>
     <a href="/manage/export" class="mb-4 inline-flex text-sm font-semibold text-violet-600 underline dark:text-violet-400">내역 포함 백업 받기</a>
-    <form action="/history/clear" method="post" data-confirm-message="상세 내역을 비울까요? 점수는 그대로입니다."><button type="submit" class="btn-secondary">내역 비우기</button></form>
+    <form action="/history/clear" method="post" data-confirm-message="상세 내역을 비울까요? 점수는 그대로입니다.">
+      {% include "partials/snapshot.html" %}
+      <button type="submit" class="btn-secondary">내역 비우기</button></form>
   </details>
   {% endif %}
 </div>
