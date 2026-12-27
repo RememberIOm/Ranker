@@ -43,6 +43,7 @@ jobs:
           flyctl deploy --remote-only --ha=false
           flyctl scale show
           flyctl volumes list --json | jq '"활성 볼륨 \(length)개"'
-          flyctl ips list | awk -F '│' '{print $1}'
+          # 주소를 제외하고 공유 여부와 IP 유형을 표시한다.
+          flyctl ips list | awk -F '│' 'NF > 1 { $2 = ""; print }'
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
