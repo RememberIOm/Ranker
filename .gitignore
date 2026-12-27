@@ -12,8 +12,7 @@ AGENTS.md
 .opencode/
 opencode.json
 
-# Tailwind 빌드 아티팩트 (docker compose tailwind 서비스가 생성)
-ranker/static/output.css
+/dist/
 node_modules/
 
 # 브라우저 테스트 결과

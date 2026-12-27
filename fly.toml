@@ -1,13 +1,8 @@
-# fly.toml — 세션 기반 멀티유저 Ranker
 app = 'battle-ranker'
 primary_region = 'nrt'
 
 [build]
   dockerfile = "docker/Dockerfile"
-
-[env]
-  COOKIE_SECURE = "true"
-  OPENBLAS_NUM_THREADS = "1"
 
 [http_service]
   internal_port = 8080
@@ -23,13 +18,3 @@ primary_region = 'nrt'
     method = "get"
     path = "/health"
     timeout = "5s"
-
-# SQLite 데이터 저장 볼륨
-[mounts]
-  source = "ranker_data"
-  destination = "/data"
-
-[[vm]]
-  # 현재 저장소 계층은 단일 프로세스 전제를 둡니다.
-  cpus = 1
-  memory = '512mb'

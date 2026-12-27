@@ -1,20 +1,29 @@
 {
   "name": "battle-ranker",
   "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
   "scripts": {
-    "build:css": "tailwindcss -i frontend/input.css -o ranker/static/output.css --minify",
-    "build:css:watch": "tailwindcss -i frontend/input.css -o ranker/static/output.css --watch=always",
-    "test:browser": "playwright test --config tests/browser/playwright.config.cjs",
-    "test:js": "node --test tests/test_battle_js.cjs"
+    "dev": "vite",
+    "build": "vite build && node scripts/offline.ts",
+    "check": "tsc && biome check src tests scripts *.ts",
+    "test": "node --test tests/*.test.ts",
+    "test:browser": "playwright test",
+    "bench:browser": "node scripts/browser.ts",
+    "bench": "node scripts/benchmark.ts"
   },
   "dependencies": {
-    "@tailwindcss/cli": "4.3.5",
-    "tailwindcss": "4.3.5"
+    "idb": "8.0.4",
+    "preact": "11.3.0",
+    "valibot": "1.6.0"
   },
   "devDependencies": {
-    "@playwright/test": "1.65.1"
-  },
-  "overrides": {
-    "@parcel/watcher": "2.6.0"
+    "@biomejs/biome": "2.6.12",
+    "@playwright/test": "1.66.1",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
+    "vite": "8.4.6"
   }
 }
