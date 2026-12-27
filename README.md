@@ -23,7 +23,7 @@
 
 ### 서버 버전에서 전환할 때
 
-**데이터 형식이 바뀌었습니다.** 새 앱은 `ranker-local-1` JSON만 읽습니다. 서버의 SQLite DB, 쿠키, 복구 코드, 이전 형식 4 백업을 가져오거나 변환하지 않습니다. 배포 후에는 이전 서버의 목록과 복구 화면에 접근할 수 없습니다. 운영 전환 전에 기존 DB와 필요한 원본 파일을 별도로 보관하세요. 기존 Fly Machine의 볼륨은 원본 보관을 위해 /data에 연결해 둡니다. Caddy는 /srv만 공개하며 새 앱은 이 볼륨의 DB를 읽거나 쓰지 않습니다.
+**데이터 형식이 바뀌었습니다.** 새 앱은 `ranker-local-1` JSON만 읽습니다. 서버의 SQLite DB, 쿠키, 복구 코드, 이전 형식 4 백업을 가져오거나 변환하지 않습니다. 배포 후에는 이전 서버의 목록과 복구 화면에 접근할 수 없습니다. 서버에는 랭킹 데이터 저장용 볼륨이 없습니다. 복구에 필요한 JSON 파일은 직접 보관하세요.
 
 ## 실행과 검증
 
@@ -68,6 +68,6 @@ docker build -f docker/Dockerfile -t ranker .
 docker run --rm -p 127.0.0.1:8080:8080 ranker
 ```
 
-컨테이너는 Caddy로 정적 파일과 `/health`를 제공합니다. 배포 대상은 Fly.io 도쿄 리전의 [battle-ranker](https://battle-ranker.fly.dev)입니다. GitHub Actions는 PR과 main 푸시에서 검증하고 main 푸시가 통과하면 배포합니다.
+컨테이너는 Caddy로 정적 파일과 `/health`를 제공합니다. 배포 대상은 Fly.io 도쿄 리전의 [battle-ranker](https://battle-ranker.fly.dev)입니다. 도쿄에 공유 CPU 1개와 메모리 256 MB인 머신 한 대를 두며, 요청이 없으면 자동 정지하고 다음 요청에서 다시 시작합니다. 정지 후 첫 접속에는 기동 시간이 추가될 수 있습니다. GitHub Actions는 PR과 main 푸시에서 검증하고 main 푸시가 통과하면 예비 머신을 추가하지 않고 배포합니다.
 
 [AGPL-3.0](LICENSE)

@@ -7,7 +7,7 @@ primary_region = 'nrt'
 [http_service]
   internal_port = 8080
   force_https = true
-  auto_stop_machines = true
+  auto_stop_machines = "stop"
   auto_start_machines = true
   min_machines_running = 0
   processes = ['app']
@@ -19,8 +19,6 @@ primary_region = 'nrt'
     path = "/health"
     timeout = "5s"
 
-# 기존 Fly Machine을 교체하거나 보관 중인 볼륨을 분리하지 않는다.
-# Caddy는 /srv만 제공하며 앱은 /data를 사용하지 않는다.
-[mounts]
-  source = "ranker_data"
-  destination = "/data"
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

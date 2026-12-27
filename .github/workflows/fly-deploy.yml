@@ -38,6 +38,23 @@ jobs:
       - uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1  # 1.6
         with:
           version: 0.5.37
-      - run: flyctl deploy --remote-only
+      - name: 기존 도쿄 볼륨 확인 후 정적 앱으로 전환
+        run: |
+          set -euo pipefail
+          flyctl scale show
+          flyctl volumes list
+          volume=$(flyctl volumes list --json | jq -er '
+            map(select(.name == "ranker_data" and .region == "nrt" and .attached_machine_id == "48ed664f242968"))
+            | select(length == 1) | .[0].id | select(startswith("vol_"))')
+          flyctl deploy --remote-only --ha=false --yes
+          flyctl scale show
+          flyctl volumes list
+          curl -fsS --retry 4 --retry-all-errors https://battle-ranker.fly.dev/health
+          curl -fsS --retry 4 --retry-all-errors https://battle-ranker.fly.dev/ | grep -q '/assets/index-'
+          flyctl volumes list --json | jq -e --arg id "$volume" '
+            any(.[]; .id == $id and .name == "ranker_data" and .region == "nrt" and (.attached_machine_id // "") == "")'
+          flyctl volumes destroy "$volume" --yes
+          flyctl volumes list
+          flyctl ips list --json | jq '[.. | objects | .type? // empty]'
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
