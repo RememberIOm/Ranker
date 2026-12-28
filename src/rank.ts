@@ -1,5 +1,6 @@
 import { type Board, limits, matchSize, type Tallies } from "./domain.ts";
 import { candidates, random } from "./match.ts";
+import { rankBounds } from "./matrix.ts";
 import { covariance, fit, type Model, predict, tolerance } from "./model.ts";
 import { minEvaluations } from "./protocol.ts";
 
@@ -165,28 +166,24 @@ export function intervals(b: Board, models: Model[], criterion: number) {
     if (criterion >= 0 && criterion !== j) continue;
     const scale = criterion < 0 ? normalized[j] : 1;
     const normal = () => Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng());
-    const z = new Float64Array(m.index.size);
+    const width = sampling.draws;
+    const z = new Float64Array(m.index.size * width);
     const indices = b.items.map((i) => m.index.get(i.id));
-    const means = b.items.map((i) => m.location.get(i.id) ?? 0);
-    for (let s = 0; s < sampling.draws; s++) {
-      for (let i = 0; i < z.length; i++) z[i] = normal();
-      m.factor.backsolve(z);
+    // 난수 소비 순서는 표본 우선으로 고정하고, 삼각계 풀이는 항목별로 묶는다.
+    for (let s = 0; s < width; s++) {
+      for (let i = 0; i < m.index.size; i++) z[i * width + s] = normal();
       for (let i = 0; i < n; i++)
-        draws[s * n + i] += scale * (means[i] + (z[indices[i] ?? -1] ?? normal() * b.sigma));
+        if (indices[i] === undefined) draws[s * n + i] += scale * (normal() * b.sigma);
+    }
+    const solved = m.factor.backsolve(z, width);
+    for (let i = 0; i < n; i++) {
+      const row = indices[i];
+      if (row === undefined) continue;
+      const mean = m.location.get(b.items[i].id)!;
+      for (let s = 0; s < width; s++) draws[s * n + i] += scale * (mean + solved[row * width + s]);
     }
   }
-  const ranks = b.items.map(() => new Uint16Array(sampling.draws));
-  const order = Uint16Array.from(b.items.keys());
-  for (let s = 0; s < sampling.draws; s++) {
-    const at = s * n;
-    order.sort((a, b) => draws[at + b] - draws[at + a]);
-    for (let i = 0; i < n; i++) ranks[order[i]][s] = i + 1;
-  }
   const tail = Math.round(((sampling.draws - 1) * (1 - sampling.coverage)) / 2);
-  return new Map(
-    ranks.map((row, i) => {
-      row.sort();
-      return [b.items[i].id, [row[tail], row[sampling.draws - 1 - tail]]];
-    }),
-  );
+  const bounds = rankBounds(draws, n, sampling.draws, tail);
+  return new Map(b.items.map(({ id }, i) => [id, [bounds[i * 2], bounds[i * 2 + 1]]]));
 }

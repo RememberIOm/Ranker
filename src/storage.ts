@@ -1,12 +1,11 @@
 import { type DBSchema, openDB } from "idb";
-import type { Board, Summary, Vote } from "./domain.ts";
+import type { Board, Summary } from "./domain.ts";
 
-// IndexedDB 형식에 속하는 묶음 크기이며 화면 페이지 크기와 독립적이다.
-const votesPerBlock = 50;
+import { VoteLog, votesPerBlock } from "./history.ts";
 
 export type Version = { key: string; revision: number };
 export type Metadata = Version & { title: string; count: number; updated: number };
-export type Entry = { metadata: Metadata; board: Board; baseline: Summary[]; history: Vote[] };
+export type Entry = { metadata: Metadata; board: Board; baseline: Summary[]; history: VoteLog };
 interface Database extends DBSchema {
   library: { key: string; value: Metadata };
   boards: { key: string; value: Board };
@@ -40,7 +39,7 @@ export async function read(key: string): Promise<Entry> {
     tx.objectStore("votes").getAll(range(key)),
     tx.done,
   ]);
-  const history = pages.flatMap((page) => JSON.parse(page) as Vote[]);
+  const history = new VoteLog(pages);
   if (!metadata || !board || !baseline || metadata.count !== history.length)
     throw Error("이 브라우저에 랭킹이 없거나 내역을 읽을 수 없습니다.");
   return { metadata, board, baseline, history };
@@ -82,8 +81,7 @@ export async function save(entry: Entry, change: Change) {
       writes.push(baselines.put(baseline, key));
     // 중첩 객체 수에 비례하는 구조화 복제 비용을 피하고 마지막 묶음만 갱신한다.
     const writePage = (at: number) => {
-      const page = history.slice(at, at + votesPerBlock);
-      writes.push(votes.put(JSON.stringify(page), [key, at]));
+      writes.push(votes.put(history.blocks[at / votesPerBlock], [key, at]));
     };
     if (change === "create") {
       for (let at = 0; at < history.length; at += votesPerBlock) writePage(at);

@@ -388,3 +388,28 @@ test("항목이 둘일 때도 투표하고 셋째 항목을 추가하면 3개 �
   expect(data.history[0].answers[0].groups[0]).toHaveLength(2);
   expect(data.history[1].answers[0].groups).toHaveLength(3);
 });
+
+test("계산 엔진 초기화가 늦어도 첫 요청과 연달아 보낸 요청이 순서대로 처리된다", async ({ page }) => {
+  const workerReady = page.waitForEvent("worker");
+  await page.goto("/");
+  const worker = await workerReady;
+  await expect(page.locator("main")).toHaveAttribute("aria-busy", "false");
+  const replies = await page.evaluate(async (url) => {
+    const task = new Worker(url, { type: "module" });
+    try {
+      return await new Promise<number[]>((resolve, reject) => {
+        const ids: number[] = [];
+        task.onmessage = ({ data }) => {
+          if (data.error) reject(Error(data.error));
+          ids.push(data.id);
+          if (ids.length === 3) resolve(ids);
+        };
+        task.onerror = (e) => reject(Error(e.message));
+        for (const id of [1, 2, 3]) task.postMessage({ type: "list", value: null, id });
+      });
+    } finally {
+      task.terminate();
+    }
+  }, worker.url());
+  expect(replies).toEqual([1, 2, 3]);
+});

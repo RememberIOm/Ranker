@@ -27,7 +27,7 @@
 
 ## 실행과 검증
 
-Node.js 26과 npm을 사용합니다. 의존성은 `package-lock.json`에 고정합니다.
+Node.js 26과 npm을 사용합니다. 의존성은 `package-lock.json`에 고정합니다. 브라우저는 WebAssembly SIMD를 지원해야 합니다. 개발 서버 시작, 검사, 테스트, 빌드와 벤치마크 명령은 AssemblyScript 소스를 컴파일해 `.generated/`에 WebAssembly와 타입 선언을 만듭니다. `assembly/`를 수정했다면 개발 서버를 다시 시작하세요.
 
 ```bash
 npm ci
@@ -54,12 +54,13 @@ npm run bench:browser
 | 경로 | 역할 |
 |---|---|
 | `src/*.tsx`, `src/style.css`, `src/chart.ts` | Preact 화면, Tailwind CSS 스타일, Chart.js 점수 분포 |
-| `src/client.ts`, `src/protocol.ts`, `src/worker.ts` | 화면과 Web Worker 간 메시지, 변경 직렬화, 계산과 저장 |
-| `src/domain.ts`, `src/storage.ts` | Valibot 검증, 관측 집계, IndexedDB 트랜잭션 |
+| `src/client.ts`, `src/protocol.ts`, `src/worker.ts`, `src/session.ts` | 화면과 Web Worker 간 메시지, 변경 직렬화, 계산과 저장 |
+| `src/domain.ts`, `src/history.ts`, `src/storage.ts` | 입력 검증, 관측 집계, 투표 내역과 IndexedDB 트랜잭션 |
 | `src/model.ts`, `src/matrix.ts` | 일반화 Plackett–Luce 모델과 희소 행렬 연산 |
+| `assembly/*.ts`, `scripts/kernel.ts` | 희소 행렬 분해, 삼각계 풀이, 순위 범위 계산과 WebAssembly 빌드 |
 | `src/match.ts`, `src/rank.ts` | 대진 선택, 점수와 순위의 불확실성 |
 | `scripts/offline.ts`, `scripts/sw.js` | 빌드별 정적 파일 캐시 |
-| `tests/`, `scripts/benchmark.ts`, `scripts/browser.ts` | 수치·동작 검증과 성능 측정 |
+| `tests/`, `scripts/benchmark.ts`, `scripts/browser.ts`, `scripts/compare.ts` | 수치·동작 검증과 성능 측정 |
 
 ## 배포
 

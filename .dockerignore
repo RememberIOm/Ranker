@@ -13,3 +13,6 @@
 !scripts/sw.js
 !docker/
 !docker/**
+!assembly/
+!assembly/**
+!scripts/kernel.ts

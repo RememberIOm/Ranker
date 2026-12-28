@@ -1,121 +1,75 @@
-// 최종 Hessian의 Cholesky 인자를 열별로 보관해 예측과 순위 계산에서 공유한다.
-type Column = { rows: Uint16Array; values: Float64Array };
+import { instantiate } from "../.generated/factor.js";
+import { binary } from "../.generated/wasm.ts";
+
+const bytes = Uint8Array.from(atob(binary), (ch) => ch.charCodeAt(0));
+const kernel = await instantiate(await WebAssembly.compile(bytes), { env: {} });
+
+function compute<T>(run: () => T) {
+  try {
+    return run();
+  } finally {
+    kernel.collect();
+  }
+}
+
+// 제거 트리에서 선행 이웃부터 루트까지 올라가며 각 행의 비영 원소를 한 번씩 찾는다.
+// 첫 순회에서 열 크기를 세고 두 번째 순회에서 정렬된 CSC 배열을 바로 채운다.
+function pattern(neighbors: Map<number, number>[], visit: (col: number, row: number) => void) {
+  const n = neighbors.length;
+  const parent = new Int32Array(n).fill(n);
+  const seen = new Int32Array(n).fill(-1);
+  for (let i = 0; i < n; i++) {
+    visit(i, i);
+    for (let j of neighbors[i].keys()) {
+      while (j < i && seen[j] !== i) {
+        seen[j] = i;
+        visit(j, i);
+        if (parent[j] === n) parent[j] = i;
+        j = parent[j];
+      }
+    }
+  }
+}
 
 export class Factor {
-  readonly columns: Column[];
-  readonly diagonal: Float64Array;
-  constructor(neighbors: Map<number, number>[]) {
-    const n = neighbors.length;
-    this.diagonal = new Float64Array(n);
-    // 제거 트리에서 각 행의 선행 이웃부터 루트까지 올라가며 fill-in을 한 번씩 찾는다.
-    const rows = Array.from({ length: n }, (): number[] => []);
-    const seen = new Int32Array(n).fill(-1);
-    for (let i = 0; i < n; i++) {
-      for (let j of neighbors[i].keys()) {
-        while (j < i && seen[j] !== i) {
-          seen[j] = i;
-          rows[j].push(i);
-          j = rows[j][0];
-        }
+  readonly ptr: Int32Array;
+  readonly rows: Uint16Array;
+  readonly values: Float64Array;
+  constructor(matrix: Precision) {
+    const { offsets, diagonal, values } = matrix;
+    const n = diagonal.length;
+    const ptr = new Int32Array(n + 1);
+    pattern(offsets, (j) => ptr[j + 1]++);
+    for (let j = 0; j < n; j++) ptr[j + 1] += ptr[j];
+    const cursor = ptr.slice();
+    const rows = new Uint16Array(ptr[n]);
+    const data = new Float64Array(ptr[n]);
+    // 원래 행에 있는 값만 흩어 놓아 fill-in마다 Map을 조회하지 않는다.
+    const work = new Float64Array(n);
+    pattern(offsets, (j, i) => {
+      const pos = cursor[j]++;
+      rows[pos] = i;
+      if (i === j) {
+        data[pos] = diagonal[i];
+        for (const [col, k] of offsets[i]) work[col] = values[k];
+      } else {
+        data[pos] = work[j];
+        work[j] = 0;
       }
-    }
-    this.columns = rows.map((rows) => ({
-      rows: Uint16Array.from(rows),
-      values: new Float64Array(rows.length),
-    }));
+    });
+    this.ptr = ptr;
+    this.rows = rows;
+    this.values = compute(() => kernel.cholesky(ptr, rows, data));
   }
 
-  // 오른쪽 부분 행렬을 열 단위로 갱신한다. 작업 벡터 하나만 밀집 배열로 편다.
-  decompose() {
-    const { columns, diagonal } = this;
-    const work = new Float64Array(columns.length);
-    for (let i = 0; i < columns.length; i++) {
-      if (!(diagonal[i] > 0)) throw Error("점수의 불확실성을 계산하지 못했습니다.");
-      const pivot = Math.sqrt(diagonal[i]);
-      diagonal[i] = pivot;
-      const { rows, values } = columns[i];
-      for (let j = 0; j < rows.length; j++) {
-        values[j] /= pivot;
-        work[rows[j]] = values[j];
-      }
-      for (let j = 0; j < rows.length; j++) {
-        const col = columns[rows[j]],
-          x = values[j];
-        diagonal[rows[j]] -= x * x;
-        // 현재 열에 속한 모든 후속 행은 서로 연결되어 있다.
-        for (let k = 0; k < col.rows.length; k++) col.values[k] -= x * work[col.rows[k]];
-      }
-      for (const row of rows) work[row] = 0;
-    }
-  }
-
-  // 필요한 단위벡터에 대해 L⁻¹을 동시에 적용한다. 최초 비영 원소 이전의 열은 건너뛴다.
   inverseColumns(indices: number[]) {
-    const width = indices.length;
-    const rhs = new Float64Array(this.columns.length * width);
-    for (let j = 0; j < width; j++) rhs[indices[j] * width + j] = 1;
-    let used = 0;
-    for (let i = 0; i < this.columns.length; i++) {
-      if (indices[used] === i) used++;
-      if (!used) continue;
-      const { rows, values } = this.columns[i],
-        base = i * width;
-      for (let k = 0; k < used; k++) rhs[base + k] /= this.diagonal[i];
-      for (let j = 0; j < rows.length; j++) {
-        const at = rows[j] * width,
-          x = values[j];
-        for (let k = 0; k < used; k++) rhs[at + k] -= x * rhs[base + k];
-      }
-    }
-    return rhs;
+    return compute(() => kernel.forward(this.ptr, this.rows, this.values, Uint16Array.from(indices)));
   }
-
-  backsolve(x: Float64Array) {
-    for (let i = x.length - 1; i >= 0; i--) {
-      const { rows, values } = this.columns[i];
-      let value = x[i];
-      for (let j = 0; j < rows.length; j++) value -= values[j] * x[rows[j]];
-      x[i] = value / this.diagonal[i];
-    }
+  backsolve(rhs: Float64Array, width: number) {
+    return compute(() => kernel.backward(this.ptr, this.rows, this.values, rhs, width));
   }
-
-  // Takahashi 재귀식으로 분산에 필요한 역행렬 원소만 계산한다.
   variances() {
-    const { columns, diagonal } = this;
-    const inverse = columns.map((c) => new Float64Array(c.rows.length));
-    const result = new Float64Array(columns.length);
-    const scratch = new Float64Array(columns.length),
-      member = new Uint8Array(columns.length);
-    const work = new Float64Array(columns.length);
-    for (let i = columns.length - 1; i >= 0; i--) {
-      const { rows, values } = columns[i];
-      for (let j = 0; j < rows.length; j++) {
-        work[rows[j]] = values[j];
-        member[rows[j]] = 1;
-      }
-      for (let j = 0; j < rows.length; j++) {
-        const r = rows[j],
-          other = columns[r].rows;
-        let sum = result[r] * values[j];
-        // 후속 부분 행렬의 대칭인 두 항을 동시에 누적한다.
-        for (let k = 0; k < other.length; k++) {
-          const v = inverse[r][k];
-          sum += v * work[other[k]];
-          const dest = other[k];
-          if (member[dest]) scratch[dest] += v * values[j];
-        }
-        scratch[r] += sum;
-      }
-      let diag = 1 / diagonal[i];
-      for (let j = 0; j < rows.length; j++) {
-        const r = rows[j];
-        inverse[i][j] = -scratch[r] / diagonal[i];
-        diag -= values[j] * inverse[i][j];
-        member[r] = work[r] = scratch[r] = 0;
-      }
-      result[i] = diag / diagonal[i];
-    }
-    return result;
+    return compute(() => kernel.variances(this.ptr, this.rows, this.values));
   }
 }
 
@@ -144,16 +98,7 @@ export class Precision {
     });
   }
   factorize() {
-    const factor = new Factor(this.offsets);
-    factor.diagonal.set(this.diagonal);
-    for (const [j, col] of factor.columns.entries()) {
-      for (let k = 0; k < col.rows.length; k++) {
-        const at = this.offsets[col.rows[k]].get(j);
-        if (at !== undefined) col.values[k] = this.values[at];
-      }
-    }
-    factor.decompose();
-    return factor;
+    return new Factor(this);
   }
   solve(rhs: Float64Array) {
     const { diagonal: d, rows, cols, values } = this;
@@ -200,46 +145,24 @@ export function eliminationOrder(ids: number[], edges: Iterable<number[][]>) {
   const index = new Map(ids.map((id, i) => [id, i]));
   const n = ids.length,
     words = Math.ceil(n / 32);
-  const graph = ids.map(() => new Uint32Array(words)),
-    degree = new Int32Array(n);
+  const graph = new Uint32Array(n * words);
+  const row: number[] = [];
   for (const groups of edges) {
-    const row = groups.flat().map((id) => index.get(id)!);
-    for (const i of row)
-      for (const j of row) {
-        if (i === j || graph[i][j >>> 5] & (1 << j)) continue;
-        graph[i][j >>> 5] |= 1 << j;
-        degree[i]++;
-      }
-  }
-  const order: number[] = [];
-  while (order.length < n) {
-    let min = 0;
-    for (let j = 1; j < n; j++) if (degree[j] < degree[min]) min = j;
-    const row = graph[min];
-    if (degree[min] === n - order.length - 1) {
-      for (let j = 0; j < n; j++) if (degree[j] < n) order.push(ids[j]);
-      break;
-    }
-    order.push(ids[min]);
-    degree[min] = n;
-    for (let i = 0; i < words; i++) {
-      for (let mask = row[i]; mask; mask &= mask - 1) {
-        const j = i * 32 + 31 - Math.clz32(mask & -mask);
-        const target = graph[j];
-        target[min >>> 5] &= ~(1 << min);
-        // 소거한 이웃과 아래 OR에서 생길 자기 자신을 제외하고 새 이웃의 비트를 센다.
-        let d = degree[j] - 2;
-        for (let k = 0; k < words; k++) {
-          let added = row[k] & ~target[k];
-          target[k] |= row[k];
-          added -= (added >>> 1) & 0x55555555;
-          added = (added & 0x33333333) + ((added >>> 2) & 0x33333333);
-          d += (((added + (added >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+    row.length = 0;
+    for (const group of groups)
+      for (const id of group) {
+        const i = index.get(id)!;
+        for (const j of row) {
+          graph[i * words + (j >>> 5)] |= 1 << j;
+          graph[j * words + (i >>> 5)] |= 1 << i;
         }
-        target[j >>> 5] &= ~(1 << j);
-        degree[j] = d;
+        row.push(i);
       }
-    }
   }
-  return order;
+  const order = compute(() => kernel.minimumDegree(graph, n));
+  return Array.from(order, (i) => ids[i]);
+}
+
+export function rankBounds(draws: Float64Array, n: number, samples: number, tail: number) {
+  return compute(() => kernel.bounds(draws, n, samples, tail));
 }

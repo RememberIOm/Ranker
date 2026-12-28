@@ -71,26 +71,78 @@ const board = v.pipe(
   ),
 );
 
-const groups = v.pipe(
-  v.array(v.pipe(v.array(id), v.minLength(1), v.maxLength(3))),
-  v.minLength(1),
-  v.maxLength(3),
-  v.check((g) => [2, 3].includes(g.flat().length) && unique(g.flat())),
-);
-const answer = v.strictObject({ id, label: text(limits.label), groups: v.nullable(groups) });
-const event = v.pipe(
-  v.strictObject({
-    time: integer(0, 8640000000000000),
-    items: v.pipe(v.array(item), v.minLength(2), v.maxLength(3), v.check(distinct)),
-    answers: v.pipe(v.array(answer), v.minLength(1), v.maxLength(limits.criteria), v.check(distinct)),
-  }),
-  v.check((e) =>
-    e.answers.every((a) => {
-      const ids = a.groups?.flat();
-      return !ids || (ids.length === e.items.length && e.items.every((i) => ids.includes(i.id)));
-    }),
-  ),
-);
+export type Vote = {
+  time: number;
+  items: Item[];
+  answers: { id: number; label: string; groups: number[][] | null }[];
+};
+
+function isId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+// 한 응답 안에서 모든 항목은 정확히 한 그룹에 속해야 한다.
+function validGroups(value: unknown, items?: Item[]): value is number[][] {
+  if (!Array.isArray(value) || !value.length || value.length > 3) return false;
+  const seen: number[] = [];
+  for (const group of value) {
+    if (!Array.isArray(group) || !group.length || group.length + seen.length > 3) return false;
+    for (const id of group) {
+      if (!isId(id) || seen.includes(id)) return false;
+      seen.push(id);
+    }
+  }
+  return items
+    ? seen.length === items.length && items.every((i) => seen.includes(i.id))
+    : seen.length >= 2;
+}
+
+function fields(value: unknown, count: number): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === count
+  );
+}
+
+// 최대 10만 건을 읽으므로 중첩 배열마다 검증 결과 객체를 만들지 않는다.
+// 백업과 새 투표에 같은 검사를 적용하고 필드 순서와 공백을 정규화한다.
+function parseVote(value: unknown): Vote | undefined {
+  if (!fields(value, 3)) return;
+  const { time, items, answers } = value;
+  if (
+    typeof time !== "number" ||
+    !Number.isSafeInteger(time) ||
+    time < 0 ||
+    time > 8640000000000000 ||
+    !Array.isArray(items) ||
+    items.length < 2 ||
+    items.length > 3 ||
+    !Array.isArray(answers) ||
+    !answers.length ||
+    answers.length > limits.criteria
+  )
+    return;
+  const vote: Vote = { time, items: [], answers: [] };
+  for (const item of items) {
+    if (!fields(item, 2) || !isId(item.id) || typeof item.name !== "string") return;
+    const name = item.name.trim();
+    if (!name || name.length > limits.name || vote.items.some((i) => i.id === item.id)) return;
+    vote.items.push({ id: item.id, name });
+  }
+  for (const answer of answers) {
+    if (!fields(answer, 3) || !isId(answer.id) || typeof answer.label !== "string") return;
+    const label = answer.label.trim();
+    if (!label || label.length > limits.label || vote.answers.some((a) => a.id === answer.id)) return;
+    const groups = answer.groups;
+    if (groups !== null && !validGroups(groups, vote.items)) return;
+    vote.answers.push({ id: answer.id, label, groups });
+  }
+  return vote;
+}
+
+const groups = v.custom<number[][]>((value) => validGroups(value));
 const summary = v.strictObject({
   id,
   skipped: integer(0),
@@ -100,15 +152,14 @@ const backup = v.strictObject({
   format: v.literal("ranker-local-1"),
   board,
   baseline: v.pipe(v.array(summary), v.maxLength(limits.criteria), v.check(distinct)),
-  history: v.pipe(v.array(event), v.maxLength(limits.events)),
+  history: v.custom<unknown[]>((value) => Array.isArray(value) && value.length <= limits.events),
 });
 
 export type Board = v.InferOutput<typeof board>;
 export type Settings = v.InferOutput<typeof settings>;
 export type Item = v.InferOutput<typeof item>;
-export type Vote = v.InferOutput<typeof event>;
 export type Summary = v.InferOutput<typeof summary>;
-export type Backup = v.InferOutput<typeof backup>;
+export type Backup = Omit<v.InferOutput<typeof backup>, "history"> & { history: Vote[] };
 export type Action =
   | { type: "settings"; settings: Settings }
   | { type: "add"; names: string[] }
@@ -176,13 +227,13 @@ export const matchSize = (b: Board) => (b.items.length === 2 ? 2 : b.size);
 export function makeVote(b: Board, ids: number[], answers: (number[][] | null)[]): Vote {
   if (ids.length !== matchSize(b) || answers.length !== b.criteria.length)
     throw Error("모든 기준에 응답해 주세요.");
-  const parsed = v.safeParse(event, {
+  const parsed = parseVote({
     time: Date.now(),
     items: ids.map((id) => b.items.find((i) => i.id === id)),
     answers: b.criteria.map(({ id, label }, i) => ({ id, label, groups: answers[i] })),
   });
-  if (!parsed.success) throw Error("선택한 순위와 대결 항목이 맞지 않습니다.");
-  return parsed.output;
+  if (!parsed) throw Error("선택한 순위와 대결 항목이 맞지 않습니다.");
+  return parsed;
 }
 
 export class Tally {
@@ -192,7 +243,9 @@ export class Tally {
   record(groups: number[][] | null, delta: number) {
     if (!groups) this.skipped += delta;
     else {
-      const ordered = groups.map((g) => g.toSorted((a, b) => a - b));
+      const ordered = groups.every((g) => g.length === 1)
+        ? groups
+        : groups.map((g) => (g.length === 1 ? g : g.toSorted((a, b) => a - b)));
       const key = JSON.stringify(ordered);
       const count = (this.rows.get(key)?.count ?? 0) + delta;
       if (count < 0) throw Error("투표 내역이 일치하지 않습니다.");
@@ -209,7 +262,7 @@ export function record(tallies: Tallies, vote: Vote, delta: number) {
   for (const a of vote.answers) tallies.get(a.id)?.record(a.groups, delta);
 }
 
-export function aggregate(b: Board, baseline: Summary[], history: Vote[]) {
+export function aggregate(b: Board, baseline: Summary[], history: Iterable<Vote>) {
   const tallies = new Map(b.criteria.map((c) => [c.id, new Tally()]));
   for (const s of baseline) {
     const tally = tallies.get(s.id);
@@ -224,10 +277,15 @@ export function summarize(tallies: Tallies): Summary[] {
   return Array.from(tallies, ([id, t]) => ({ id, skipped: t.skipped, rows: [...t.rows.values()] }));
 }
 
-export const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).length;
+const encoder = new TextEncoder();
+export function utf8Length(text: string) {
+  return encoder.encode(text).length;
+}
+export const bytes = (value: unknown) => utf8Length(JSON.stringify(value));
 export function parseBackup(raw: string): Backup {
   const invalid = "유효한 Ranker 로컬 백업이 아닙니다.";
-  if (new TextEncoder().encode(raw).length > limits.bytes) throw Error("백업 용량 한도를 넘었습니다.");
+  if (raw.length > limits.bytes || (raw.length * 3 > limits.bytes && utf8Length(raw) > limits.bytes))
+    throw Error("백업 용량 한도를 넘었습니다.");
   let data: unknown;
   try {
     data = JSON.parse(raw);
@@ -236,13 +294,21 @@ export function parseBackup(raw: string): Backup {
   }
   const parsed = v.safeParse(backup, data, { abortEarly: true });
   if (!parsed.success) throw Error(invalid);
-  const { board: b, baseline, history } = parsed.output;
+  const { board, baseline, history } = parsed.output;
   if (
-    baseline.some((s) => s.rows.some((r) => r.groups.flat().some((id) => id >= b.nextItem))) ||
-    history.some(
-      (e) => e.items.some((i) => i.id >= b.nextItem) || e.answers.some((a) => a.id >= b.nextCriterion),
-    )
+    baseline.some((s) => s.rows.some((r) => r.groups.some((g) => g.some((id) => id >= board.nextItem))))
   )
     throw Error(invalid);
-  return parsed.output;
+  const votes: Vote[] = [];
+  for (const value of history) {
+    const vote = parseVote(value);
+    if (
+      !vote ||
+      vote.items.some((i) => i.id >= board.nextItem) ||
+      vote.answers.some((a) => a.id >= board.nextCriterion)
+    )
+      throw Error(invalid);
+    votes.push(vote);
+  }
+  return { format: parsed.output.format, board, baseline, history: votes };
 }

@@ -1,4 +1,4 @@
-import { covariance, fisher, type Model } from "./model.ts";
+import { covariance, Fisher, type Model } from "./model.ts";
 
 // 전수 탐색이 비싼 경우에만 표본 수를 제한한다.
 export const search = { pool: 64, candidates: 512 };
@@ -87,14 +87,29 @@ export function candidates(
         for (let j = 0; j <= i; j++) {
           gram[j * n + i] = gram[i * n + j] -= (sums[i] * sums[j]) / pool.length;
         }
-      const cache = new Map<string, number>();
-      for (const [i, choice] of choices.entries()) {
-        const signature = choice.filter((x) => model.counts.has(pool[x])).join(",");
+      const cache = new Map<number, number>();
+      const fisher = new Fisher();
+      const x = new Float64Array(size + 2);
+      const info = new Float64Array(x.length ** 2);
+      const system = new Float64Array(info.length);
+      const columns = new Array<number>(size + 2);
+      columns[size] = n - 2;
+      columns[size + 1] = n - 1;
+      const known = pool.map((id) => model.counts.has(id));
+      const means = keys.map((id) => model.location.get(id) ?? 0);
+      for (let i = 0; i < choices.length; i++) {
+        // 관측이 없는 항목은 서로 교환 가능하다. 알려진 위치만 n진수로 묶는다.
+        let signature = 0;
+        for (let j = 0; j < size; j++) {
+          const at = choices[i][j];
+          columns[j] = at;
+          if (known[at]) signature = signature * n + at + 1;
+        }
         let gain = cache.get(signature);
         if (gain === undefined) {
-          const columns = [...choice, n - 2, n - 1];
-          const info = fisher(Float64Array.from(columns, (j) => model.location.get(keys[j]) ?? 0));
-          gain = reduction(info, c, gram, columns, n);
+          for (let j = 0; j < columns.length; j++) x[j] = means[columns[j]];
+          fisher.evaluate(x, info);
+          gain = reduction(info, c, gram, columns, n, system);
           cache.set(signature, gain);
         }
         scores[i] += weight * gain;
@@ -113,9 +128,15 @@ export function candidates(
 }
 
 // Woodbury 항등식에 따라 tr((I + F C)⁻¹ F G)를 작은 선형계 하나로 계산한다.
-function reduction(f: Float64Array, c: Float64Array, g: Float64Array, cols: number[], stride: number) {
-  const n = cols.length,
-    a = new Float64Array(n * n);
+function reduction(
+  f: Float64Array,
+  c: Float64Array,
+  g: Float64Array,
+  cols: number[],
+  stride: number,
+  a: Float64Array,
+) {
+  const n = cols.length;
   for (let i = 0; i < n; i++)
     for (let j = 0; j < n; j++) {
       let value = Number(i === j);
