@@ -1,4 +1,4 @@
-import { type DBSchema, openDB } from "idb";
+import { type DBSchema, openDB, type StoreNames } from "idb";
 import type { Board, Summary } from "./domain.ts";
 
 import { VoteLog, votesPerBlock } from "./history.ts";
@@ -64,35 +64,31 @@ export type Change = "create" | "edit" | "vote" | "undo" | "clear";
 export async function save(entry: Entry, change: Change) {
   const { metadata, board, baseline, history } = entry;
   const { key, revision } = metadata;
-  const tx = (await database).transaction(["library", "boards", "baselines", "votes"], "readwrite", {
-    durability: "strict",
-  });
-  const library = tx.objectStore("library"),
-    boards = tx.objectStore("boards");
-  const baselines = tx.objectStore("baselines"),
-    votes = tx.objectStore("votes");
+  const stores: StoreNames<Database>[] = ["library"];
+  if (change === "create" || change === "edit") stores.push("boards");
+  if (change === "create" || change === "edit" || change === "clear") stores.push("baselines");
+  if (change !== "edit") stores.push("votes");
+  const tx = (await database).transaction(stores, "readwrite", { durability: "strict" });
+  const library = tx.objectStore("library");
   try {
     const current = await library.get(key);
     if (change === "create" ? !!current : current?.revision !== revision - 1) throw Error(conflict);
-    const writes: Promise<unknown>[] = [];
-    writes.push(library.put(metadata, key));
-    if (change === "create" || change === "edit") writes.push(boards.put(board, key));
-    if (change === "create" || change === "edit" || change === "clear")
-      writes.push(baselines.put(baseline, key));
-    // 중첩 객체 수에 비례하는 구조화 복제 비용을 피하고 마지막 묶음만 갱신한다.
-    const writePage = (at: number) => {
-      writes.push(votes.put(history.blocks[at / votesPerBlock], [key, at]));
-    };
-    if (change === "create") {
-      for (let at = 0; at < history.length; at += votesPerBlock) writePage(at);
+    const writes: Promise<unknown>[] = [tx.done, library.put(metadata, key)];
+    if (stores.includes("boards")) writes.push(tx.objectStore("boards").put(board, key));
+    if (stores.includes("baselines")) writes.push(tx.objectStore("baselines").put(baseline, key));
+    if (stores.includes("votes")) {
+      const votes = tx.objectStore("votes");
+      if (change === "clear") writes.push(votes.delete(range(key)));
+      else if (change === "undo" && history.length % votesPerBlock === 0) {
+        writes.push(votes.delete([key, history.length]));
+      } else {
+        // 가져오기는 모든 블록을 쓰고 투표·취소는 마지막 블록만 쓴다.
+        const first = change === "create" ? 0 : history.blocks.length - 1;
+        for (let i = first; i < history.blocks.length; i++)
+          writes.push(votes.put(history.blocks[i], [key, i * votesPerBlock]));
+      }
     }
-    if (change === "vote" || change === "undo") {
-      const index = history.length - Number(change === "vote");
-      if (change === "undo" && index % votesPerBlock === 0) writes.push(votes.delete([key, index]));
-      else writePage(index - (index % votesPerBlock));
-    }
-    if (change === "clear") writes.push(votes.delete(range(key)));
-    await Promise.all([...writes, tx.done]);
+    await Promise.all(writes);
   } catch (error) {
     try {
       tx.abort();

@@ -1,3 +1,8 @@
+declare const version: string;
+declare const files: string[];
+declare const self: ServiceWorkerGlobalScope;
+const assets = new Set(files);
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches
@@ -17,7 +22,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   const path = url.pathname === "/" ? "/index.html" : url.pathname;
-  if (event.request.method === "GET" && url.origin === self.location.origin && files.includes(path)) {
+  if (event.request.method === "GET" && url.origin === self.location.origin && assets.has(path)) {
     event.respondWith(
       caches.open(version).then(async (cache) => (await cache.match(path)) ?? fetch(event.request)),
     );

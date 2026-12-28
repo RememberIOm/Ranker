@@ -38,10 +38,14 @@ export class VoteLog {
   }
 
   push(vote: Vote) {
+    const encoded = JSON.stringify(vote);
+    const index = Math.floor(this.length / votesPerBlock);
     if (this.tail.length === votesPerBlock) this.tail = [];
+    this.blocks[index] = this.tail.length
+      ? `${this.blocks[index].slice(0, -1)},${encoded}]`
+      : `[${encoded}]`;
     this.tail.push(vote);
-    this.bytes += utf8Length(JSON.stringify(vote)) + Number(this.length > 0);
-    this.blocks[Math.floor(this.length / votesPerBlock)] = JSON.stringify(this.tail);
+    this.bytes += utf8Length(encoded) + Number(this.length > 0);
     this.length++;
   }
 
@@ -69,7 +73,8 @@ export class VoteLog {
     const start = Math.max(0, end - size);
     const result: Vote[] = [];
     for (let at = start; at < end; ) {
-      const block = this.decode(Math.floor(at / votesPerBlock));
+      const index = Math.floor(at / votesPerBlock);
+      const block = index === this.blocks.length - 1 ? this.tail : this.decode(index);
       const offset = at % votesPerBlock;
       const count = Math.min(end - at, block.length - offset);
       result.push(...block.slice(offset, offset + count));

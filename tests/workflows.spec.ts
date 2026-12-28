@@ -413,3 +413,34 @@ test("계산 엔진 초기화가 늦어도 첫 요청과 연달아 보낸 요청
   }, worker.url());
   expect(replies).toEqual([1, 2, 3]);
 });
+
+test("모두 건너뛴 직후에는 다른 미평가 항목을 배정하고 새로고침해도 유지한다", async ({ page }) => {
+  await setup(page, "봄\n여름\n가을\n겨울");
+  await button(page, "대결").click();
+  const names = () => page.locator(".card strong").allTextContents();
+  await expect(page.locator(".card strong")).toHaveCount(2);
+  const first = await names();
+  await button(page, "모두 건너뛰기").click();
+  await submit(page).click();
+  await button(page, "다음 대결").click();
+  const second = await names();
+  expect(new Set([...first, ...second]).size).toBe(4);
+  await page.reload();
+  await expect(page.locator(".card strong")).toHaveText(second);
+});
+
+test("초기 로딩 중 선택한 메뉴를 Worker 준비 직후 연다", async ({ page }) => {
+  const ready = Promise.withResolvers<void>();
+  await page.route("**/assets/worker-*.js", async (route) => {
+    await ready.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+    await page.getByRole("navigation").getByRole("button", { name: "내 랭킹" }).click();
+    await expect(page.locator("main")).toHaveAttribute("aria-busy", "true");
+  } finally {
+    ready.resolve();
+  }
+  await expect(page.getByLabel("새 랭킹 이름")).toBeVisible();
+});

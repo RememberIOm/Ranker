@@ -113,9 +113,9 @@ test("단절된 비교 그래프와 32비트 경계에서도 공분산과 순위
 test("후보를 중복 없이 추출하고 집중 대결과 조합 수를 지킨다", () => {
   for (const focused of [true, false])
     for (const size of [2, 3]) {
-      const sets = options(9, size, focused, random(42));
+      const sets = options(9, size, Number(focused), random(42));
       assert.equal(sets.length, size === 2 ? (focused ? 8 : 36) : focused ? 28 : 84);
-      const large = options(64, size, focused, random(42));
+      const large = options(64, size, Number(focused), random(42));
       assert.equal(new Set(large.map((row) => row.toSorted().join(","))).size, large.length);
       assert.ok(large.every((row) => new Set(row).size === size && (!focused || row.includes(0))));
     }

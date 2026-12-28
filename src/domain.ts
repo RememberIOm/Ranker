@@ -299,16 +299,21 @@ export function parseBackup(raw: string): Backup {
     baseline.some((s) => s.rows.some((r) => r.groups.some((g) => g.some((id) => id >= board.nextItem))))
   )
     throw Error(invalid);
-  const votes: Vote[] = [];
-  for (const value of history) {
-    const vote = parseVote(value);
+  if (!normalizeHistory(history, board)) throw Error(invalid);
+  return { format: parsed.output.format, board, baseline, history };
+}
+
+// 원본 배열의 각 원소를 검증 직후 교체해 투표 객체 두 벌을 붙잡아 두지 않는다.
+function normalizeHistory(history: unknown[], board: Board): history is Vote[] {
+  for (let i = 0; i < history.length; i++) {
+    const vote = parseVote(history[i]);
     if (
       !vote ||
-      vote.items.some((i) => i.id >= board.nextItem) ||
-      vote.answers.some((a) => a.id >= board.nextCriterion)
+      vote.items.some((item) => item.id >= board.nextItem) ||
+      vote.answers.some((answer) => answer.id >= board.nextCriterion)
     )
-      throw Error(invalid);
-    votes.push(vote);
+      return false;
+    history[i] = vote;
   }
-  return { format: parsed.output.format, board, baseline, history: votes };
+  return true;
 }

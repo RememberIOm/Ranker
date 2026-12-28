@@ -147,7 +147,11 @@ function Items(props: Controls) {
     change({ type: "add", names: field.value.split("\n") }, (next) => {
       form.reset();
       setPage(Math.floor((next.board.items.length - 1) / pageSize));
-      requestAnimationFrame(() => field.focus({ preventScroll: true }));
+      requestAnimationFrame(() => {
+        // 저장 직후 다른 입력란으로 이동했다면 그곳에서 입력을 이어 간다.
+        if (document.activeElement === document.body || form.contains(document.activeElement))
+          field.focus({ preventScroll: true });
+      });
     });
   }
   return (

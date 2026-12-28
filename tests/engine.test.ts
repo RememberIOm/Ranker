@@ -11,9 +11,10 @@ import {
 } from "../src/domain.ts";
 import { packHistory, VoteLog } from "../src/history.ts";
 import { random } from "../src/match.ts";
+import { rankBounds } from "../src/matrix.ts";
 import { analyze, intervals, ranked } from "../src/rank.ts";
 
-test("두 기준의 동률·건너뛰기·미평가 항목을 포함한 집중 대진과 순위가 이전 버전과 같다", () => {
+test("두 기준의 동률·건너뛰기·미평가 항목을 포함한 집중 대진과 순위가 유효하다", () => {
   const board = editBoard(createBoard("종합"), {
     type: "add",
     names: Array.from({ length: 73 }, (_, i) => String(i + 1)),
@@ -34,8 +35,9 @@ test("두 기준의 동률·건너뛰기·미평가 항목을 포함한 집중 �
     );
   });
   const s = analyze(board, aggregate(board, [], votes), 42, undefined, 6);
-  // 38b6f6c에서 같은 입력과 seed로 얻은 기준값이다.
-  assert.deepEqual(s.match, [73, 55, 6]);
+  assert.ok(s.match.includes(6));
+  assert.equal(new Set(s.match).size, 3);
+  // 점수와 범위의 기준값은 38b6f6c에서 같은 입력으로 얻었다.
   const cases = [
     {
       criterion: -1,
@@ -212,4 +214,189 @@ test("삭제한 상대까지 포함한 항목 수가 1500을 넘으면 적합 �
   const replaced = editBoard(removed, { type: "add", names: ["새 항목"] });
   assert.equal(replaced.items.length, 1500);
   assert.throws(() => analyze(replaced, aggregate(replaced, [], [past]), 42), /과거 대결 상대/);
+});
+
+test("건너뛰지 않으면 최소 횟수의 대결로 전 항목을 한 번 이상 평가한다", () => {
+  const b = editBoard(createBoard("첫 평가"), {
+    type: "add",
+    names: Array.from({ length: 131 }, (_, i) => String(i)),
+  });
+  for (const size of [2, 3] as const) {
+    b.size = size;
+    const tally = aggregate(b, [], []);
+    let state = analyze(b, tally, 50);
+    for (let round = 1; round <= Math.ceil(b.items.length / size); round++) {
+      const ids = state.match;
+      tally.get(1)!.record([ids], 1);
+      state = analyze(b, tally, round, state.cache, undefined, ids);
+      assert.equal(state.models[0].counts.size, Math.min(round * size, b.items.length));
+      assert.ok(state.match.some((id) => !ids.includes(id)));
+    }
+  }
+});
+
+test("우열이 분명한 1위보다 접전인 쌍을 고르고 집중 평가에서는 대상의 경쟁자를 고른다", () => {
+  const b = editBoard(createBoard("접전"), {
+    type: "add",
+    names: ["1위", "중위 A", "중위 B", "하위 A", "하위 B"],
+  });
+  const tally = aggregate(b, [], []);
+  for (const id of [2, 3, 4, 5]) tally.get(1)!.record([[1], [id]], 10);
+  for (const [a, b] of [
+    [2, 3],
+    [3, 2],
+    [2, 4],
+    [3, 4],
+    [4, 5],
+    [5, 4],
+  ])
+    tally.get(1)!.record([[a], [b]], 25);
+  const state = analyze(b, tally, 10);
+  assert.deepEqual(state.match.toSorted(), [4, 5]);
+  const focused = analyze(b, tally, 10, state.cache, 2);
+  assert.deepEqual(focused.match.toSorted(), [2, 3]);
+  const next = analyze(b, tally, 10, state.cache, 2, focused.match);
+  assert.ok(next.match.includes(2) && !next.match.includes(3));
+});
+
+test("누적 응답이 많아 모든 순서 역전 확률이 극히 작아도 가장 가까운 두 항목을 비교한다", () => {
+  const b = editBoard(createBoard("확실한 순위"), { type: "add", names: ["상", "중", "하"] });
+  const tally = aggregate(b, [], []);
+  for (const [a, b, count] of [
+    [1, 2, 80000],
+    [2, 1, 20000],
+    [2, 3, 60000],
+    [3, 2, 40000],
+  ])
+    tally.get(1)!.record([[a], [b]], count);
+  for (const seed of [1, 2, 3, 4, 5]) assert.deepEqual(analyze(b, tally, seed).match.toSorted(), [2, 3]);
+});
+
+test("두 기준의 선호가 상쇄되면 종합 점수가 접전인 상대를 선택한다", () => {
+  const board = editBoard(createBoard("가중치"), { type: "add", names: ["대상", "나", "다", "라"] });
+  board.criteria.push({ id: 2, label: "두 번째", weight: 1 });
+  board.nextCriterion = 3;
+  const tally = aggregate(board, [], []);
+  // 대상이 나·다·라에게 이긴 횟수. '다'는 두 기준에서 각각 크게 이기고 지지만 종합은 동점이다.
+  for (const [id, wins] of [
+    [1, [50, 90, 10]],
+    [2, [90, 10, 50]],
+  ] as const) {
+    for (const [i, count] of wins.entries()) {
+      tally.get(id)!.record([[1], [i + 2]], count);
+      tally.get(id)!.record([[i + 2], [1]], 100 - count);
+    }
+  }
+  const balanced = analyze(board, tally, 1, undefined, 1);
+  assert.deepEqual(balanced.match.toSorted(), [1, 3]);
+  for (const [weight, rival] of [
+    [0.1, 2],
+    [10, 4],
+  ]) {
+    board.criteria[1].weight = weight;
+    const changed = analyze(board, tally, 1, balanced.cache, 1);
+    assert.deepEqual(changed.match.toSorted(), [1, rival]);
+  }
+});
+
+test("큰 ID를 쓰는 두 기준에서 연속 재적합과 집중 대진이 교체 전 기록과 같다", () => {
+  const board = editBoard(createBoard("연속 투표"), {
+    type: "add",
+    names: Array.from({ length: 67 }, (_, i) => String(i + 1)),
+  });
+  board.blind = false;
+  board.criteria.push({ id: 2, label: "기타", weight: 3 });
+  board.nextCriterion = 3;
+  const offset = 2 ** 48;
+  for (const item of board.items) item.id += offset;
+  board.nextItem += offset;
+  const ids = board.items.map((i) => i.id);
+  const tally = aggregate(board, [], []);
+  const first = tally.get(1)!,
+    second = tally.get(2)!;
+  for (let i = 0; i < ids.length; i++) {
+    const x = ids[i],
+      y = ids[(i + 1) % ids.length],
+      z = ids[(i + 7) % ids.length];
+    first.record([[y], [x, z]], i + 1);
+    second.record([[x], [y], [z]], ids.length - i);
+  }
+  // 기존 TypeScript 적합·대진 코드에 같은 순서로 응답한 결과다.
+  const expected = [
+    [64, 67],
+    [7, 9, 5],
+    [63, 62],
+    [65, 62, 67],
+    [7, 5],
+    [62, 60, 64],
+    [67, 65],
+    [8, 7, 5],
+    [62, 64],
+    [65, 61, 63],
+    [7, 5],
+    [64, 65, 66],
+  ];
+  let previous: ReturnType<typeof analyze> | undefined;
+  for (const [i, match] of expected.entries()) {
+    board.size = i % 2 ? 3 : 2;
+    const state = analyze(
+      board,
+      tally,
+      17 + i,
+      previous?.cache,
+      i % 3 === 1 ? ids[4] : undefined,
+      previous?.match,
+    );
+    assert.deepEqual(
+      state.match.map((id) => id - offset),
+      match,
+    );
+    if (i + 1 < expected.length) {
+      first.record(
+        state.match.map((x) => [x]),
+        1,
+      );
+      second.record(i % 4 === 1 ? null : [state.match], 1);
+    }
+    previous = state;
+  }
+  const models = previous!.models;
+  const top = ranked(board, models, -1).slice(0, 4);
+  assert.deepEqual(
+    top.map((row) => row.name),
+    ["1", "2", "3", "8"],
+  );
+  assert.ok(Math.abs(top[0].mu - 7.827568885755095) < 1e-9);
+  assert.ok(Math.abs(top[0].sd - 0.3587618224043012) < 1e-9);
+  assert.deepEqual([...intervals(board, models, -1).values()].slice(0, 5), [
+    [1, 1],
+    [2, 2],
+    [3, 4],
+    [4, 8],
+    [4, 9],
+  ]);
+});
+
+test("같은 점수와 극단값이 섞인 표본의 순위 범위가 전체 안정 정렬 결과와 같다", () => {
+  const rng = random(613);
+  for (const n of [0, 1, 2, 33, 1500]) {
+    const order = Array.from({ length: n }, (_, i) => i);
+    const ranks = order.map(() => [] as number[]);
+    const samples = 31;
+    const draws = new Float64Array(samples * n);
+    for (let s = 0; s < samples; s++) {
+      const scores = draws.subarray(s * n, (s + 1) * n);
+      for (let i = 0; i < n; i++)
+        scores[i] = s % 3 === 0 ? 0 : i === s ? 1e12 : Math.floor(rng() * n) * Number.EPSILON;
+      order.sort((a, b) => scores[b] - scores[a]);
+      for (const [i, id] of order.entries()) ranks[id].push(i + 1);
+    }
+    for (const tail of [0, 1, 15]) {
+      const expected = ranks.flatMap((row) => {
+        row.sort((a, b) => a - b);
+        return [row[tail], row[samples - 1 - tail]];
+      });
+      assert.deepEqual([...rankBounds(draws, n, samples, tail)], expected);
+    }
+  }
 });

@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "node scripts/kernel.ts && vite",
     "build": "node scripts/kernel.ts && vite build && node scripts/offline.ts",
-    "check": "node scripts/kernel.ts && tsc && biome check assembly src tests scripts *.ts",
+    "check": "node scripts/kernel.ts && tsc && tsc -p scripts/tsconfig.json && biome check assembly src tests scripts *.ts",
     "test": "node scripts/kernel.ts && node --test tests/*.test.ts",
     "test:browser": "playwright test",
     "bench:browser": "node scripts/kernel.ts && node scripts/browser.ts",

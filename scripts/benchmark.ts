@@ -1,4 +1,4 @@
-import { candidates, random } from "../src/match.ts";
+import { random, selectMatch } from "../src/match.ts";
 import { fit, type Observation } from "../src/model.ts";
 
 const population = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
@@ -26,9 +26,7 @@ function measure(n: number, count: number) {
     const estimated = performance.now();
     model.factor.variances();
     const middle = performance.now();
-    const pool = candidates(population(n), 3, 42);
-    pool.add(model, 1);
-    const chosen = pool.best();
+    const chosen = selectMatch(population(n), 3, 42, [{ model, weight: 1, response: 1 }]);
     const next = performance.now();
     fit([...rows, { groups: chosen.map((id) => [id]), count: 1 }], 2, model.location);
 
@@ -59,9 +57,16 @@ function simulate(seed: number, active: boolean, size: number) {
   const truth = ids.map(() => Math.sqrt(-2 * Math.log(1 - rng())) * Math.cos(2 * Math.PI * rng()));
   let model = fit(rows, 2);
   for (let i = 0; i < 120; i++) {
-    const pool = candidates(ids, size, i + seed);
-    if (active) pool.add(model, 1);
-    const selected = active ? pool.best() : draw(n, size, picker);
+    const selected = active
+      ? selectMatch(
+          ids,
+          size,
+          i + seed,
+          [{ model, weight: 1, response: 1 }],
+          undefined,
+          rows.at(-1)?.groups.flat(),
+        )
+      : draw(n, size, picker);
     const noisy = truth.map((x) => x - Math.log(-Math.log(1 - rng())));
     rows.push({
       groups: selected.sort((a, b) => noisy[b - 1] - noisy[a - 1]).map((id) => [id]),

@@ -1,5 +1,5 @@
 import { type Board, limits, matchSize, type Tallies } from "./domain.ts";
-import { candidates, random } from "./match.ts";
+import { random, selectMatch } from "./match.ts";
 import { rankBounds } from "./matrix.ts";
 import { covariance, fit, type Model, predict, tolerance } from "./model.ts";
 import { minEvaluations } from "./protocol.ts";
@@ -56,10 +56,12 @@ export function ranked(b: Board, models: Model[], criterion: number): Row[] {
     const selected = scores[criterion] ?? { mu: total, sd: Math.sqrt(variance) };
     return { id, name, rank: 0, total, scores, count, ...selected };
   });
-  return orderRows(rows);
+  return assignRanks(rows).sort(
+    (a, b) => a.rank - b.rank || a.name.localeCompare(b.name, "ko") || a.id - b.id,
+  );
 }
 
-function orderRows<T extends { mu: number; rank: number; name: string; id: number }>(rows: T[]) {
+function assignRanks<T extends { mu: number; rank: number }>(rows: T[]) {
   rows.sort((a, b) => b.mu - a.mu);
   let leader = 0;
   for (const [i, r] of rows.entries()) {
@@ -67,7 +69,7 @@ function orderRows<T extends { mu: number; rank: number; name: string; id: numbe
     if (top - r.mu > tolerance * Math.max(1, Math.abs(top))) leader = i;
     r.rank = leader + 1;
   }
-  return rows.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name, "ko") || a.id - b.id);
+  return rows;
 }
 
 type Cache = Map<number, { model: Model; answered: number }>;
@@ -81,9 +83,9 @@ export function analyze(
 ) {
   const ids = b.items.map((i) => i.id);
   const size = matchSize(b);
-  const round = ids.length >= size ? candidates(ids, size, seed, focus, exclude) : null;
+  const normalized = weights(b);
   const cache: Cache = new Map();
-  const models = b.criteria.map((c) => {
+  const criteria = b.criteria.map((c, i) => {
     const t = tallies.get(c.id)!;
     const last = previous?.get(c.id);
     // 한 번에 한 표만 변경하므로 응답 수가 같으면 관측도 변하지 않았다.
@@ -100,10 +102,11 @@ export function analyze(
     }
     cache.set(c.id, { model, answered: t.answered });
     // Jeffreys 사전분포를 적용한 기준별 응답률의 사후평균
-    round?.add(model, (c.weight ** 2 * (t.answered + 0.5)) / (t.answered + t.skipped + 1));
-    return model;
+    const response = (t.answered + 0.5) / (t.answered + t.skipped + 1);
+    return { model, weight: normalized[i], response };
   });
-  const match = round?.best() ?? [];
+  const models = criteria.map((c) => c.model);
+  const match = ids.length >= size ? selectMatch(ids, size, seed, criteria, focus, exclude) : [];
   const predictions =
     match.length === 2 && !b.blind ? models.map((m) => predict(m, match[0], match[1])) : [];
   return { models, cache, match, predictions };
@@ -119,7 +122,7 @@ export function resultOf(b: Board, analysis: ReturnType<typeof analyze>, last: n
     if (models.some((m) => (m.counts.get(id) ?? 0) < minEvaluations)) insufficient.add(id);
   if (!b.blind && match.length) {
     const normalized = weights(b);
-    const rows = orderRows(
+    const rows = assignRanks(
       b.items.map((item) => ({
         ...item,
         rank: 0,

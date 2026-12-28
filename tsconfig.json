@@ -17,5 +17,6 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true
   },
+  "exclude": ["scripts/sw.ts"],
   "include": ["src", "scripts", "tests", "*.ts"]
 }

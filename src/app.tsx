@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { Battle } from "./battle.tsx";
 import { call } from "./client.ts";
 import { Icon } from "./icon.tsx";
@@ -128,7 +128,19 @@ function App() {
       } else refresh(await call("list", null));
     });
   }, []);
+  // 첫 조회 중에도 헤더는 활성 상태다. 조회가 끝나면 복원된 랭킹에서 마지막 선택을 연다.
+  const startup = useRef<{ target?: Tab } | null>({});
+  useLayoutEffect(() => {
+    if (busy || !startup.current) return;
+    const { target } = startup.current;
+    startup.current = null;
+    if (target) go(target);
+  }, [busy]);
   function go(target: Tab) {
+    if (startup.current) {
+      startup.current.target = target;
+      return;
+    }
     run(async () => {
       if (preview) await call("cancel", null);
       if (target === "홈" || target === "내 랭킹" || !active) {
@@ -244,7 +256,9 @@ function App() {
         )}
         <div role="status">
           {busy ? (
-            <span class="toast card animate-fade-in [animation-delay:250ms]">처리 중…</span>
+            <span class="toast card pointer-events-none animate-fade-in [animation-delay:250ms]">
+              처리 중…
+            </span>
           ) : (
             notice && (
               <div class="toast toast-success animate-toast-in pointer-events-none">{notice}</div>

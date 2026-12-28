@@ -10,6 +10,8 @@
 4. **랭킹**에서 종합이나 평가 기준을 선택하면 점수 분포와 순위표가 함께 바뀝니다. 검색과 필터는 전체 순위를 유지합니다. ±는 추정 표준편차이며 90% 순위 범위는 요청할 때 계산합니다. 항목 메뉴의 **집중 평가**를 선택하면 해당 항목을 포함한 대결을 이어갈 수 있습니다.
 5. **내역**에서 마지막 투표를 취소하거나 현재 설정으로 다시 계산할 수 있습니다. **내역 비우기**는 개별 투표를 누적 응답으로 합칩니다. 점수는 유지되고 비운 표는 취소할 수 없습니다.
 
+일반 대결에서는 아직 어느 기준에서도 평가받지 않은 항목을 먼저 보여 줍니다. 그다음부터는 종합 순서를 잘못 매길 때의 예상 손실을 줄일 상대를 고릅니다. 집중 평가에서는 지정 항목과 다른 항목 사이의 순서만 고려합니다. 다른 조합이 있으면 방금 투표한 조합은 연속으로 나오지 않습니다.
+
 항목 이름이나 기준 이름을 바꿔도 내역에는 투표 당시의 이름이 남습니다. 항목을 삭제하면 과거 비교는 상대의 점수에 계속 반영됩니다. 기준을 삭제하면 해당 기준의 응답은 계산에서 제외됩니다.
 
 ## 저장과 이동
@@ -27,7 +29,7 @@
 
 ## 실행과 검증
 
-Node.js 26과 npm을 사용합니다. 의존성은 `package-lock.json`에 고정합니다. 브라우저는 WebAssembly SIMD를 지원해야 합니다. 개발 서버 시작, 검사, 테스트, 빌드와 벤치마크 명령은 AssemblyScript 소스를 컴파일해 `.generated/`에 WebAssembly와 타입 선언을 만듭니다. `assembly/`를 수정했다면 개발 서버를 다시 시작하세요.
+Node.js 26과 npm을 사용합니다. 의존성은 `package-lock.json`에 고정합니다. 브라우저는 WebAssembly SIMD를 지원해야 합니다. 개발 서버 시작, 검사, 테스트, 빌드와 벤치마크 명령은 AssemblyScript 소스를 컴파일하고 Binaryen으로 최적화해 `.generated/`에 WebAssembly와 타입 선언을 만듭니다. `assembly/`를 수정했다면 개발 서버를 다시 시작하세요.
 
 ```bash
 npm ci
@@ -56,11 +58,11 @@ npm run bench:browser
 | `src/*.tsx`, `src/style.css`, `src/chart.ts` | Preact 화면, Tailwind CSS 스타일, Chart.js 점수 분포 |
 | `src/client.ts`, `src/protocol.ts`, `src/worker.ts`, `src/session.ts` | 화면과 Web Worker 간 메시지, 변경 직렬화, 계산과 저장 |
 | `src/domain.ts`, `src/history.ts`, `src/storage.ts` | 입력 검증, 관측 집계, 투표 내역과 IndexedDB 트랜잭션 |
-| `src/model.ts`, `src/matrix.ts` | 일반화 Plackett–Luce 모델과 희소 행렬 연산 |
-| `assembly/*.ts`, `scripts/kernel.ts` | 희소 행렬 분해, 삼각계 풀이, 순위 범위 계산과 WebAssembly 빌드 |
+| `src/model.ts`, `src/matrix.ts` | 관측의 좌표 변환, WebAssembly 호출, 승·무·패 예측 |
+| `assembly/*.ts`, `scripts/kernel.ts` | 일반화 Plackett–Luce 적합, 희소 행렬 연산, 대진 채점, 순위 범위와 WebAssembly 빌드 |
 | `src/match.ts`, `src/rank.ts` | 대진 선택, 점수와 순위의 불확실성 |
-| `scripts/offline.ts`, `scripts/sw.js` | 빌드별 정적 파일 캐시 |
-| `tests/`, `scripts/benchmark.ts`, `scripts/browser.ts`, `scripts/compare.ts` | 수치·동작 검증과 성능 측정 |
+| `scripts/offline.ts`, `scripts/sw.ts` | 빌드별 정적 파일 캐시와 `/sw.js` 생성 |
+| `tests/`, `scripts/benchmark.ts`, `scripts/browser.ts`, `scripts/compare.ts`, `scripts/replay.ts`, `scripts/quality.ts` | 수치·동작 검증과 성능 측정 |
 
 ## 배포
 

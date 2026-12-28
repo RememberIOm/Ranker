@@ -38,29 +38,74 @@ export function minimumDegree(graph: Uint32Array, n: i32): Uint16Array {
   return order;
 }
 
-// 표본마다 안정 병합 정렬한 뒤 항목별 순위 빈도만 누적한다.
+// 표본의 최댓값부터 최솟값까지 n개 구간으로 나눈다. 구간 내부는 원래 f64로
+// 안정 병합 정렬하므로 매우 가까운 두 값과 동점의 순서까지 보존된다.
+function sortBucket(
+  draws: Float64Array,
+  base: i32,
+  order: Uint16Array,
+  temp: Uint16Array,
+  lo: i32,
+  hi: i32,
+): void {
+  for (let width = 1; width < hi - lo; width *= 2) {
+    for (let start = lo; start + width < hi; start += 2 * width) {
+      const mid = start + width,
+        end = min(hi, mid + width);
+      if (draws[base + order[mid - 1]] >= draws[base + order[mid]]) continue;
+      let a = start,
+        b = mid;
+      for (let k = start; k < end; k++) {
+        if (a < mid && (b === end || draws[base + order[a]] >= draws[base + order[b]]))
+          temp[k] = order[a++];
+        else temp[k] = order[b++];
+      }
+      for (let k = start; k < end; k++) order[k] = temp[k];
+    }
+  }
+}
+
 export function bounds(draws: Float64Array, n: i32, samples: i32, tail: i32): Uint16Array {
   const counts = new Uint16Array(n * n);
-  let order = new Uint16Array(n);
-  let temp = new Uint16Array(n);
+  const order = new Uint16Array(n);
+  const temp = new Uint16Array(n),
+    bucket = new Uint16Array(n);
+  const cursor = new Int32Array(n);
   for (let i = 0; i < n; i++) order[i] = u16(i);
-  for (let s = 0; s < samples; s++) {
+  for (let s = 0; s < samples && n > 0; s++) {
     const base = s * n;
-    for (let width = 1; width < n; width *= 2) {
-      for (let start = 0; start < n; start += 2 * width) {
-        const mid = min(n, start + width),
-          end = min(n, mid + width);
-        let a = start,
-          b = mid;
-        for (let k = start; k < end; k++) {
-          if (a < mid && (b === end || draws[base + order[a]] >= draws[base + order[b]]))
-            temp[k] = order[a++];
-          else temp[k] = order[b++];
-        }
+    let low = draws[base],
+      high = low;
+    for (let i = 1; i < n; i++) {
+      low = min(low, draws[base + i]);
+      high = max(high, draws[base + i]);
+    }
+    if (high > low) {
+      cursor.fill(0);
+      const scale = f64(n - 1) / (high - low);
+      for (let i = 0; i < n; i++) {
+        const key = min(n - 1, i32((high - draws[base + i]) * scale));
+        bucket[i] = u16(key);
+        cursor[key]++;
       }
-      const swap = order;
-      order = temp;
-      temp = swap;
+      let total = 0;
+      for (let i = 0; i < n; i++) {
+        const count = cursor[i];
+        cursor[i] = total;
+        total += count;
+      }
+      for (let i = 0; i < n; i++) {
+        const id = order[i];
+        const pos = cursor[bucket[id]]++;
+        temp[pos] = id;
+      }
+      let lo = 0;
+      for (let i = 0; i < n; i++) {
+        const hi = cursor[i];
+        if (hi - lo > 1) sortBucket(draws, base, temp, order, lo, hi);
+        lo = hi;
+      }
+      order.set(temp);
     }
     for (let k = 0; k < n; k++) counts[order[k] * n + k]++;
   }

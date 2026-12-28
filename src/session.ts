@@ -10,6 +10,7 @@ import {
   parseBackup,
   record,
   summarize,
+  type Tallies,
   validateBoard,
 } from "./domain.ts";
 import { packHistory, VoteLog } from "./history.ts";
@@ -29,12 +30,27 @@ import {
 function seed(meta: Entry["metadata"]) {
   return Number.parseInt(meta.key.slice(0, 8), 16) ^ meta.revision;
 }
+function analyzeEntry(
+  entry: Entry,
+  tallies: Tallies,
+  previous?: ReturnType<typeof analyze>["cache"],
+  focus?: number,
+) {
+  return analyze(
+    entry.board,
+    tallies,
+    seed(entry.metadata),
+    previous,
+    focus,
+    entry.history.last?.items.map((i) => i.id),
+  );
+}
 function restore(
   entry: Entry,
   existing?: ReturnType<typeof analyze>,
   tallies = aggregate(entry.board, entry.baseline, entry.history),
 ) {
-  const analysis = existing ?? analyze(entry.board, tallies, seed(entry.metadata));
+  const analysis = existing ?? analyzeEntry(entry, tallies);
   return { entry, tallies, analysis, baseBytes: baseSize(entry) };
 }
 function baseSize({ board, baseline }: Entry) {
@@ -118,7 +134,7 @@ async function change(s: Session, action: Action, focus?: number) {
     title: board.title,
   };
   if (kind === "edit" || kind === "clear") s.baseBytes = baseSize(entry);
-  s.analysis = analyze(board, s.tallies, seed(entry.metadata), s.analysis.cache, focus);
+  s.analysis = analyzeEntry(entry, s.tallies, s.analysis.cache, focus);
   return commit(s, kind);
 }
 

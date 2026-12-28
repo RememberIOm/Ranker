@@ -10,7 +10,7 @@
 !src/**
 !scripts/
 !scripts/offline.ts
-!scripts/sw.js
+!scripts/sw.ts
 !docker/
 !docker/**
 !assembly/
